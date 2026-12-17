@@ -76,6 +76,6 @@ In **Band Desktop 0.6.3**, we assigned a Codex reviewer task #1, **Verify Invest
 
 | Contributor | Article | LinkedIn | Reddit |
 |---|---|---|---|
-| Project author | Pending review | [Project post](https://www.linkedin.com/feed/update/urn:li:share:7539365047500898304/) | Pending |
+| Project author | [Technical article](https://www.linkedin.com/pulse/how-hindsight-changed-first-check-invoice-vignesh-s-rg0oc/) | [Project post](https://www.linkedin.com/feed/update/urn:li:share:7539365047500898304/) | Pending |
 
-Team video pending.
+[Watch the narrated team demo on YouTube](https://youtu.be/PJv2NB0vSxY) (3:13, 1080p) · [Read the illustrated walkthrough](docs/ledgermind-article.md)
