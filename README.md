@@ -66,12 +66,16 @@ We verified live retain and recall against a dedicated Hindsight bank using synt
 
 In **Band Desktop 0.6.3**, we assigned a Codex reviewer task #1, **Verify Investigation Evidence panel**, in the **LedgerMind Review** room. The completed review at 9:08 PM IST reported eight passing tests and passed the browser and API checks for all three invoices. These results describe a synthetic walkthrough. We have no measured production impact.
 
+### Investigation Evidence screenshots
+
+[Confirmed shipment](docs/evidence/1041.png) · [Pending shipment and eligible observation](docs/evidence/1082.png) · [Closed shipment](docs/evidence/1120.png)
+
 ## Content links
 
 [Project repository](https://github.com/vigneshsiva11/ledgermind-ai) · [Closed-shipment API response](docs/INV-1120-response.json)
 
 | Contributor | Article | LinkedIn | Reddit |
 |---|---|---|---|
-| Project author | Pending review | Pending | Pending |
+| Project author | Pending review | [Project post](https://www.linkedin.com/feed/update/urn:li:share:7539365047500898304/) | Pending |
 
 Team video pending.
