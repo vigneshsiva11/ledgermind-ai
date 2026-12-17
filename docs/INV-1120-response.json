@@ -1,0 +1,51 @@
+{
+  "baseline": {
+    "cause": "Unresolved quantity discrepancy",
+    "action": "Request a corrected invoice or updated receipt evidence",
+    "evidence": "The current shipment is closed. Historic split shipments do not establish an open shipment for this order.",
+    "hold": true,
+    "used": []
+  },
+  "enhanced": {
+    "cause": "Unresolved quantity discrepancy",
+    "action": "Request a corrected invoice or updated receipt evidence",
+    "evidence": "The current shipment is closed. Historic split shipments do not establish an open shipment for this order.",
+    "hold": true,
+    "used": []
+  },
+  "mode": "hindsight",
+  "records": [],
+  "override": true,
+  "observations": [
+    {
+      "caseId": "CASE-1041",
+      "reference": "SHIP-2180",
+      "label": "Partial delivery verified",
+      "status": "Contradicted by current records",
+      "expiresAt": "2027-03-17T14:49:21.251Z"
+    }
+  ],
+  "checks": [
+    {
+      "cause": "Supplier overbilling",
+      "check": "Compare billed and ordered units",
+      "record": "INV-1120 · 40 billed / PO-2234 · 40 ordered",
+      "finding": "Needs verification",
+      "action": "Request a corrected invoice or updated receipt evidence."
+    },
+    {
+      "cause": "Missing receipt entry",
+      "check": "Reconcile the receiving log",
+      "record": "GRN-2234 · 25 received / 40 billed",
+      "finding": "Needs verification",
+      "action": "Check for an unposted receipt for 15 units."
+    },
+    {
+      "cause": "Outstanding split delivery",
+      "check": "Check shipment status",
+      "record": "PO-2234 · shipment closed",
+      "finding": "Ruled out by closure",
+      "action": "Use the closed order record. Do not assume another shipment."
+    }
+  ]
+}

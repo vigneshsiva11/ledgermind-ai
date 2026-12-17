@@ -1,0 +1,159 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createServer} from 'node:http';
+import {fixtures, investigate, validate, validateOutcome, assessMemory, quantityChecks} from '../ledger.mjs';
+
+test('three-way matching uses current quantity and integer unit prices', () => {
+  assert.deepEqual(validate(fixtures[0]),[{code:'QUANTITY_MISMATCH',expected:80,actual:100}]);
+  assert.equal(validate(fixtures[3])[0].code,'PRICE_MISMATCH');
+  assert.deepEqual(validate(fixtures[4]),[]);
+  assert.throws(()=>validateOutcome(fixtures[1],'partial_delivery','SHIP-2217'),/conflicts/);
+});
+
+test('verified history changes investigation order and never clears a hold', () => {
+  const records = [{caseId:'CASE-1041',outcome:'partial_delivery'}];
+  assert.equal(investigate(fixtures[1]).cause,'Insufficient evidence');
+  assert.equal(investigate(fixtures[1],records).cause,'Possible partial delivery');
+  assert.equal(investigate(fixtures[1],records).hold,true);
+  assert.deepEqual(investigate(fixtures[2],records).used,[]);
+});
+
+test('observations expire at the cutoff and a closed shipment blocks an active precedent',()=>{
+  const now='2026-12-17T00:00:00.000Z';
+  const active={caseId:'CASE-1041',outcome:'partial_delivery',expiresAt:'2026-12-18T00:00:00.000Z'};
+  const expired={...active,caseId:'CASE-999',expiresAt:now};
+  const pending=assessMemory(fixtures[1],[active,expired],now);
+  assert.deepEqual(pending.observations.map(o=>o.status),['Eligible','Expired']);
+  assert.deepEqual(investigate(fixtures[1],pending.eligible).used,['CASE-1041']);
+  const closed=assessMemory(fixtures[2],[active,expired],now);
+  assert.deepEqual(closed.observations.map(o=>o.status),['Contradicted by current records','Expired']);
+  assert.deepEqual(closed.eligible,[]);
+  assert.equal(assessMemory(fixtures[2],[expired],now).override,false);
+  assert.equal(quantityChecks(fixtures[1]).length,3);
+  assert.ok(quantityChecks(fixtures[1]).every(c=>c.record && c.finding==='Needs verification'));
+  assert.deepEqual(quantityChecks(fixtures[4]),[]);
+});
+
+test('current evidence stays independent of the order suggested by history',()=>{
+  const [confirmed,pending,closed,price]=fixtures;
+  const first=quantityChecks(confirmed)[0];
+  assert.match(first.record,/PO-2180.*confirmed/);
+  assert.equal(first.finding,'Confirmed');
+  const current=quantityChecks(pending);
+  const reordered=quantityChecks(pending,['CASE-1041']);
+  assert.deepEqual(reordered,[current[1],current[0],current[2]]);
+  assert.match(reordered[0].record,/PO-2217.*pending/);
+  assert.equal(reordered[0].finding,'Needs verification');
+  assert.ok(reordered.every(c=>c.check && c.record && c.action));
+  const missing=quantityChecks({...pending,shipment:undefined});
+  assert.equal(missing.find(c=>c.check==='Check shipment status').finding,'Needs verification');
+  const shut=quantityChecks(closed);
+  assert.match(shut[0].action,/corrected invoice/);
+  assert.match(shut.find(c=>c.check==='Check shipment status').finding,/closure/);
+  assert.equal(quantityChecks(price)[0].finding,'Price mismatch');
+});
+
+async function startApp(t, options) {
+  const child = spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:'0',HOST:'127.0.0.1',LEDGER_DB:':memory:',HINDSIGHT_API_KEY:'',...options}});
+  t.after(()=>child.kill());
+  const [chunk] = await once(child.stdout,'data');
+  const port = /port (\d+)/.exec(chunk.toString())[1];
+  const base = 'http://127.0.0.1:'+port;
+  return async (path,body) => {
+    const response=await fetch(base+path,body===undefined?{}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    if(path==='/')return {status:response.status,data:await response.text()};
+    return {status:response.status,data:await response.json()};
+  };
+}
+
+test('25 received and 20 billed routes to manual review even with split-delivery history',async t=>{
+  const invoice={...fixtures[4],id:'INV-2520',received:25,billed:20};
+  const request=await startApp(t,{});
+  const imported=await request('/api/invoices',invoice);
+  assert.equal(imported.status,201);
+  assert.deepEqual(imported.data.invoice.flags,[{code:'PARTIAL_INVOICE',expected:25,actual:20}]);
+  const path='/api/invoices/INV-2520/';
+  const {data}=await request(path+'investigate',{});
+  assert.equal(data.baseline.cause,'Partial invoice — review required');
+  assert.match(data.baseline.action,/manual review/);
+  assert.equal(data.baseline.hold,true);
+  assert.equal(data.checks[0].finding,'5 received units not on this invoice');
+  assert.deepEqual(investigate(invoice,[{outcome:'partial_delivery',caseId:'CASE-1'}]),data.baseline);
+  assert.equal((await request(path+'verify',{outcome:'billing_error',reference:'SHIP-1234'})).status,400);
+  assert.equal(investigate(fixtures[4]).hold,false);
+});
+
+test('HTTP local workflow persists an outcome, prevents duplicates and renders page',async t=>{
+  const request=await startApp(t,{});
+  assert.match((await request('/')).data,/Invoice exceptions/);
+  const path='/api/invoices/';
+  const before=(await request(path+'INV-1082/investigate',{})).data;
+  assert.deepEqual(before.enhanced,before.baseline);
+  assert.equal(before.baseline.hold,true);
+  assert.equal(before.baseline.cause,'Insufficient evidence');
+  const imported={...fixtures[0],id:'INV-1920'};
+  assert.equal((await request('/api/invoices',imported)).status,201);
+  assert.equal((await request('/api/invoices',imported)).status,409);
+  assert.equal((await request(path+'INV-1920/audit')).data.events[0].event,'intake.duplicate');
+  const record={outcome:'partial_delivery',reference:'SHIP-2180'};
+  assert.equal((await request(path+'INV-1041/verify',record)).status,201);
+  assert.equal((await request(path+'INV-1041/verify',record)).status,409);
+  const saved=(await request('/api/invoices')).data.invoices.find(i=>i.id==='INV-1041');
+  assert.deepEqual(saved.verification,{caseId:'CASE-1041',sync:'local',reference:'SHIP-2180'});
+  const compare=(await request(path+'INV-1082/investigate',{})).data;
+  assert.equal(compare.mode,'local');
+  assert.deepEqual(compare.enhanced.used,['CASE-1041']);
+  assert.equal(compare.enhanced.hold,true);
+  assert.deepEqual(compare.baseline,before.baseline);
+  assert.equal(compare.enhanced.action,'Ask receiving to verify the outstanding shipment first');
+  assert.equal(compare.observations[0].status,'Eligible');
+  assert.equal(compare.checks.length,3);
+  assert.equal(before.checks[0].check,'Reconcile the receiving log');
+  assert.equal(compare.checks[0].check,'Check shipment status');
+  assert.equal(compare.checks[0].finding,'Needs verification');
+  const trace=(await request(path+'INV-1082/audit')).data.events[0];
+  assert.equal(JSON.parse(trace.detail).firstCheck,compare.checks[0].check);
+  assert.equal(compare.records[0].reference,'SHIP-2180');
+  const closed=(await request(path+'INV-1120/investigate',{})).data;
+  assert.equal(closed.override,true);
+  assert.equal(closed.observations[0].status,'Contradicted by current records');
+  assert.equal(closed.enhanced.hold,true);
+  assert.deepEqual(closed.enhanced.used,[]);
+  assert.equal((await request(path+'INV-1124/investigate',{})).data.records.length,0);
+  assert.equal((await request(path+'INV-1041/audit')).data.events[0].event,'outcome.verified');
+});
+
+test('Hindsight adapter sends retain and recall requests and uses only locally verified references',async t=>{
+  let retained, failRecall=false, failRetain=true;
+  const mock=createServer(async (req,res)=>{
+    let raw=''; for await(const chunk of req)raw+=chunk;
+    const payload=JSON.parse(raw);
+    assert.equal(req.headers.authorization,'Bearer test-key');
+    if(req.url.endsWith('/recall')) {
+      assert.equal(payload.tags[0],'vendor:orion');
+      res.writeHead(failRecall?503:200,{'content-type':'application/json'});
+      return res.end(JSON.stringify({results:[{document_id:'CASE-1041'},{document_id:'FORGED'}]}));
+    }
+    assert.equal(req.url,'/v1/default/banks/test-bank/memories');
+    retained=payload.items[0];
+    res.writeHead(failRetain?503:200,{'content-type':'application/json'});res.end('{}');
+  });
+  mock.listen(0,'127.0.0.1');
+  await once(mock,'listening');
+  t.after(()=>mock.close());
+  const request=await startApp(t,{HINDSIGHT_API_KEY:'test-key',HINDSIGHT_BANK_ID:'test-bank',HINDSIGHT_BASE_URL:'http://127.0.0.1:'+mock.address().port});
+  const path='/api/invoices/';
+  const verified=(await request(path+'INV-1041/verify',{outcome:'partial_delivery',reference:'SHIP-2180'})).data;
+  assert.equal(verified.record.sync,'pending');
+  assert.equal(retained.document_id,'CASE-1041');
+  assert.deepEqual((await request(path+'INV-1082/investigate',{})).data.enhanced.used,[]);
+  failRetain=false;
+  assert.equal((await request(path+'INV-1041/retry',{})).data.record.sync,'synced');
+  assert.deepEqual((await request(path+'INV-1082/investigate',{})).data.enhanced.used,['CASE-1041']);
+  failRecall=true;
+  const outage=(await request(path+'INV-1082/investigate',{})).data;
+  assert.equal(outage.mode,'unavailable');
+  assert.deepEqual(outage.enhanced,outage.baseline);
+});

@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>LedgerMind | Invoice exceptions</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head>
+<body>
+<header class="top"><div class="identity"><span class="mark" aria-hidden="true">L</span><div><strong>LedgerMind</strong><small>Accounts payable workspace</small></div></div><span id="mode" class="pill">Connecting…</span></header>
+<main>
+  <section class="intro"><div><p class="eyebrow">Finance operations</p><h1>Invoice exceptions</h1><p>Compare purchase orders, receipts and invoices. Review the evidence before resolving an exception.</p></div><div class="summary" id="summary"></div></section>
+  <div id="notice" role="status" aria-live="polite"></div>
+  <div class="workspace">
+    <aside class="panel queue"><div class="panel-title"><h2>Invoice queue</h2><span id="count"></span></div><div id="queue" aria-label="Invoice records"></div><div class="import"><a href="/sample-invoice.json" download>Download sample JSON</a><label for="invoice-file">Import invoice JSON</label><input id="invoice-file" type="file" accept=".json,application/json"></div></aside>
+    <section class="panel detail" id="detail" aria-label="Invoice detail"><p>Loading invoice records…</p></section>
+  </div>
+</main>
+</body>
+</html>

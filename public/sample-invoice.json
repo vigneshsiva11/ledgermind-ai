@@ -1,0 +1,14 @@
+{
+  "id": "INV-1201",
+  "vendor": "Orion Office Systems",
+  "vendorId": "orion",
+  "po": "PO-2250",
+  "sku": "LAP-14",
+  "ordered": 30,
+  "received": 20,
+  "billed": 30,
+  "agreedPaise": 3000000,
+  "billedPaise": 3000000,
+  "shipment": "pending_confirmation",
+  "due": "2026-12-30"
+}
