@@ -207,6 +207,33 @@ function resolutionPanel(i){
     +(memory?'<p>Resolution memory · '+escape(memory.document.slice(0,12))+'… · '+syncLabel(memory.sync)+'</p>'+(memory.sync!=='synced' && currentMode==='hindsight'?'<form class="receipt"><button class="secondary" value="sync">Retry resolution sync</button></form>':''):'')
     +'</section>';
 }
+let aiProvider, aiAvailable=false, aiBusy=false;
+function advisory(i){
+  return '<section class="section advisory"><div class="section-head"><h3>AI Investigation · '+escape(i.id)+'</h3><span class="tag">Advisory only · '+(aiProvider==='gemini'?'Gemini':aiProvider==='openai'?'OpenAI':'Unavailable')+'</span></div>'
+    +'<button id="ask-ai" class="secondary" '+(!aiAvailable||!session.reviewer||aiBusy?'disabled':'')+'>Investigate with AI</button>'
+    +'<p class="sub" role="status" id="ai-result">'+(!aiAvailable?'AI unavailable. Check the server provider, key and model. Use Run investigation above.':!session.reviewer?'Sign in for AI assistance.':'Optional · Sends scoped synthetic facts to the configured provider.')+'</p></section>';
+}
+async function askAI(){
+  const i=invoices.find(row=>row.id===activeId);
+  if(!session.reviewer||aiBusy||!aiAvailable)return;
+  const version=i.review.version;
+  const output=detail.querySelector('#ai-result');
+  aiBusy=true;
+  detail.querySelector('#ask-ai').disabled=true;
+  output.textContent='Checking invoice records…';
+  try{
+    const result=await post('/api/invoices/'+i.id+'/ai',{version});
+    if(activeId!==i.id || version!==i.review.version)return;
+    output.textContent=['AI explanation · '+result.summary,'Next check · '+result.recommendedAction,
+      'Record references · '+result.supportingReferences.join(', '),'Trusted memory used · '+(result.memoryUsed.join(', ')||'None'),
+      'Tools · '+result.tools.join(', '),...result.limitations].join('\n');
+  }catch(error){output.textContent=error.message;}
+  finally{
+    aiBusy=false;
+    const button=detail.querySelector('#ask-ai');
+    if(button && session.reviewer)button.disabled=false;
+  }
+}
 function renderDetail() {
   const i=invoices.find(row=>row.id===activeId);
   if (!i) return;
@@ -222,7 +249,7 @@ function renderDetail() {
       +(result.override?'<p class="notice">Historical partial deliveries were recalled. The current closed shipment took precedence.</p>':'')
       +(result.mode==='unavailable'?'<p class="notice error">Live recall failed. Only current records were used.</p>':'')
       :'<p class="sub">Run both investigations against the same current records and compare the suggested next action.</p>')
-    +'</section><div id="memory">'+(result ? evidenceView(result,outcome,events) : '<p class="sub">Memory insights will appear after investigation.</p>')+'</div>'+reviewPanel(i.review)+resolutionPanel(i)
+    +'</section><div id="memory">'+(result ? evidenceView(result,outcome,events) : '<p class="sub">Memory insights will appear after investigation.</p>')+'</div>'+advisory(i)+reviewPanel(i.review)+resolutionPanel(i)
     +'<section class="section"><div class="section-head"><h3>Verify outcome</h3></div>'
     +(locked()?'<p class="sub">Sign in to verify outcomes.</p>':outcome?.unverified?'<p>Unverified observation. Reviewer provenance is missing.</p>':i.verified?'<p class="sub">Verified outcome recorded.'+(outcome?' Case '+escape(outcome.caseId)+' · '+escape(outcome.reference)+' · Memory '+escape(outcome.sync)+'.':'')+'</p>'+(currentMode==='hindsight'?'<button class="secondary" id="retry">Check or retry memory sync</button>':'')
       :i.review?.resolution?.items.length?'<p>Resolution memory follows authorized approval.</p>':i.lineResults && i.flags.length?'<p class="notice">Manual review required. Resolve flagged lines before recording an invoice-wide outcome.</p>'
@@ -261,6 +288,7 @@ queue.addEventListener('click',async event=>{
   try{await refreshTrace(activeId);}catch(error){message(error.message,true);}
 });
 detail.addEventListener('click',async event=>{
+  if(event.target.id==='ask-ai')return askAI();
   if(event.target.closest('a[href="#decision-trace"]')) detail.querySelector('#decision-trace').open=true;
   if (!['investigate','retry'].includes(event.target.id)) return;
   const id=activeId, button=event.target;button.disabled=true;message('');button.textContent='Checking records…';
@@ -366,7 +394,7 @@ document.querySelector('nav').addEventListener('click',e=>{
   if(e.target.closest('a')?.hash==='#decision-trace')detail.querySelector('#decision-trace').open=true;
 });
 try {
-  ({invoices,mode:currentMode,session={}}=await request('/api/invoices'));
+  ({invoices,aiProvider,aiAvailable=false,mode:currentMode,session={}}=await request('/api/invoices'));
   renderSession();
   for(const i of invoices) if(i.verification) verified.set(i.id,{...i.verification,unverified:!i.verified});
   activeId=invoices[0]?.id;

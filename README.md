@@ -9,6 +9,7 @@ Use a trusted, single-user Windows machine with Chrome, PowerShell 7.1+ and Node
 ```powershell
 $env:Path = "C:\Program Files\nodejs;" + $env:Path
 node -v
+npm.cmd ci
 npm.cmd test
 $env:LEDGER_REVIEWER_ID = Read-Host 'Reviewer ID'
 Read-Host -MaskInput 'Set local passphrase' | node .\judge.mjs
@@ -49,11 +50,12 @@ Reject and request evidence require a one-line reason of 1–500 characters. The
 
 ## Run a clean demo on Windows
 
-Open PowerShell in the directory containing `package.json`. Node.js 24 or later is required. There are no npm dependencies. The first command prioritizes a standard Windows Node installation for this shell only. Skip it if Node 24+ is already first on PATH.
+Open PowerShell in the directory containing `package.json`. Node.js 24 or later is required. Install locked dependencies with `npm.cmd ci`. The first command prioritizes a standard Windows Node installation for this shell only. Skip it if Node 24+ is already first on PATH.
 
 ```powershell
 $env:Path = "C:\Program Files\nodejs;" + $env:Path
 node -v
+npm.cmd ci
 npm.cmd test
 npm.cmd run demo
 ```
@@ -152,3 +154,13 @@ In **Band Desktop 0.6.3**, we assigned a Codex reviewer task #1, **Verify Invest
 | Project author | [Technical article](https://www.linkedin.com/pulse/how-hindsight-changed-first-check-invoice-vignesh-s-rg0oc/) | [Project post](https://www.linkedin.com/feed/update/urn:li:share:7539365047500898304/) | Pending |
 
 [Watch the narrated team demo on YouTube](https://youtu.be/IBPNmfyI6hU) (3:13, 1080p) · [Read the illustrated walkthrough](docs/ledgermind-article.md)
+
+## Optional AI investigation (Stage 6, local review)
+
+The authenticated workspace offers **Investigate with AI** below the deterministic comparison. Without a configured provider key and model the control is disabled and the ordinary investigation remains available. The judge launcher does not read .env. Only set a provider key in a trusted server environment when authorized to send synthetic data. Running the tool can incur provider charges. The browser never needs a provider key.
+
+POST /api/invoices/:id/ai accepts only the current review version. Session, origin and CSRF checks apply. Choose LEDGER_LLM_PROVIDER=openai (default) with OPENAI_API_KEY for OpenAI Chat Completions using gpt-4.1-mini, or LEDGER_LLM_PROVIDER=gemini with GEMINI_API_KEY and GEMINI_MODEL for the official @google/genai SDK. Pick a bare gemini- model ID available to your account that supports generateContent, function calling and JSON output. No live Gemini model is assumed. Provider selection never falls back to a different credential. The SDK sends the original model turn including thought signatures with the validated function results. The server validates both providers through the same read-only tool and output checks. One tool selection round permits up to seven unique read-only calls. One structured composition round follows. Each round has a 700-token output limit and a 32 KiB message budget. The provider requests share an 18-second abort signal. Hindsight retains its own 15-second timeout. There are no automatic retries. The process allows six starts per minute, two concurrent scopes and one active request per invoice.
+
+The provider can request invoice, PO, receipt, matching, evidence status, review status and locally trusted memory projections. Descriptions, names, free-text memory, reviewer identity and credentials are excluded from tool data. A model selects from grounded summaries and record citations. The server checks the issue, next action, cited records, memory use and NONE financial decision before display. Arbitrary prose and unsolicited actions are rejected. This is constrained advisory composition, not independent adjudication. AI output is ephemeral. Local tests use an injected deterministic provider with no paid calls.
+
+Live synthetic verification used LEDGER_LLM_PROVIDER=gemini and GEMINI_MODEL=gemini-3.1-flash-lite with a server-only GEMINI_API_KEY. The authenticated investigation cited INV-1082, PO-2217 and locally trusted CASE-1041. Matching and payment state remained unchanged. Model access varies by account. The provider does not switch models automatically.

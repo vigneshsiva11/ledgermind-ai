@@ -11,5 +11,8 @@
     "test": "node --test",
     "demo": "node demo.mjs",
     "demo:live": "node --env-file-if-exists=.env demo.mjs --live"
+  },
+  "dependencies": {
+    "@google/genai": "3.11.1"
   }
 }

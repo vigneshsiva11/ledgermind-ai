@@ -114,3 +114,4 @@ nav svg{display:none}main{padding:10px}.compare{grid-template-columns:1fr}
 .balances th:first-child{width:14%}
 .balances th:nth-child(2){width:18%}
 }
+#ai-result{white-space:pre-line;margin-top:10px;line-height:1.7}.advisory{border-left:3px solid #8196b3;padding-left:14px}

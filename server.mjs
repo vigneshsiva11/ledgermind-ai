@@ -1,4 +1,5 @@
 import {classify,provenanceStore,recalledIds} from './trust.mjs';
+import {createAgent,providerConfig,available} from './agent.mjs';
 import {createServer} from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
 import {readFile} from 'node:fs/promises';
@@ -15,6 +16,8 @@ if (process.env.NODE_ENV==='production' || !['localhost','127.0.0.1'].includes(h
     !Number.isInteger(port) || port<0 || port>65535)
   throw Error('This judging server requires a local loopback host, valid port and non-production mode.');
 const auth=reviewers();
+const llm=providerConfig();
+const agent=createAgent(llm);
 const db = new DatabaseSync(process.env.LEDGER_DB || 'ledger.sqlite');
 db.exec(`
   CREATE TABLE IF NOT EXISTS imported_invoices (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -171,9 +174,9 @@ const server = createServer(async (req,res) => {
         const verification=record && {caseId:record.caseId,sync:record.sync,reference:record.reference};
         return {...invoice, flags:validate(invoice), verified:Boolean(record && trust.link(record).decision), verification,review:reviews.inspect(invoice,signedIn)};
       });
-      return send(res,200,{invoices:rows,session:auth.info(req),mode:hindsight.configured?'hindsight':'local'});
+      return send(res,200,{invoices:rows,session:auth.info(req),aiProvider:llm.provider,aiAvailable:available(llm),mode:hindsight.configured?'hindsight':'local'});
     }
-    const route = path.match(/^\/api\/invoices\/(INV-\d+)\/(investigate|verify|audit|retry|review|evidence|sync-resolution)$/);
+    const route = path.match(/^\/api\/invoices\/(INV-\d+)\/(investigate|verify|audit|retry|review|evidence|sync-resolution|ai)$/);
     let invoice = route && invoices.get(route[1]);
     if (!invoice) return send(res,404,{error:'Route not found.'});
     if(req.method==='POST' && ['evidence','sync-resolution'].includes(route[2])){
@@ -185,6 +188,24 @@ const server = createServer(async (req,res) => {
         throw new RequestError(409,'No current approved resolution to synchronize.');
       await evidence.sync(invoice.id);
       return send(res,200,{review:reviews.inspect(invoice,true)});
+    }
+    if(req.method==='POST' && route[2]==='ai'){
+      const body=await bodyOf(req);
+      auth.authorize(req);
+      if(!body || Object.keys(body).length!==1 || typeof body.version!=='string')
+        throw new RequestError(400,'Supply only the current review version.');
+      const authorize=()=>{
+        auth.authorize(req);
+        if(reviews.inspect(invoice).version!==body.version)
+          throw new RequestError(409,'Invoice changed. Refresh before investigating.');
+      };
+      const current=evidence.effective(invoice);
+      const result=await agent({invoice:current,review:reviews.inspect(invoice),items:evidence.records(invoice.id),authorize,
+        recall:async()=>{
+          const memory=await readMemory(current);
+          return {mode:memory.mode,eligible:classify(current,memory.records,memory.ids).eligible};
+        }});
+      return send(res,200,result);
     }
     if (route[2]==='review') {
       if (req.method==='GET') return send(res,200,{review:reviews.inspect(invoice,signedIn)});

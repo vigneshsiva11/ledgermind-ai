@@ -15,7 +15,7 @@ const password=randomBytes(32).toString('hex');
 const reviewer='review-'+randomBytes(5).toString('hex');
 const hash=await createVerifier(password);
 const options={...process.env,HOST:'127.0.0.1',PORT:'0',NODE_ENV:'development',
-  LEDGER_DB:':memory:',HINDSIGHT_API_KEY:'',LEDGER_REVIEWER_ID:reviewer,LEDGER_REVIEWER_HASH:hash};
+  LEDGER_DB:':memory:',LEDGER_LLM_PROVIDER:'openai',OPENAI_API_KEY:'',GEMINI_API_KEY:'',HINDSIGHT_API_KEY:'',LEDGER_REVIEWER_ID:reviewer,LEDGER_REVIEWER_HASH:hash};
 const endpoint=id=>'/api/invoices/'+id+'/review';
 const exact=(id,changes={})=>({...fixtures[4],id:'INV-'+id,po:'PO-'+id,...changes});
 
@@ -501,4 +501,15 @@ test('anonymous demo observations remain local context only',async()=>{
     assert.deepEqual(data.enhanced,data.baseline);
     blocked(data.review);
   }finally{await c.stop();}
+});
+test('AI route checks identity, CSRF, origin, version and provider without writes',async()=>{
+  const id='INV-1082', path='/api/invoices/'+id+'/ai';
+  const before=await review(id), body={version:before.version};
+  assert.equal((await api.request(path,body)).status,401);
+  assert.equal((await api.request(path,body,{cookie:session.cookie})).status,403);
+  assert.equal((await api.request(path,body,session,{origin:'https://invalid.example'})).status,403);
+  assert.equal((await api.request(path,{...body,action:'approve'},session)).status,400);
+  assert.equal((await api.request(path,{version:'stale'},session)).status,409);
+  assert.equal((await api.request(path,body,session)).status,503);
+  assert.deepEqual(await review(id),before);
 });
