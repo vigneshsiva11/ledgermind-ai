@@ -17,7 +17,24 @@ async function provision() {
   process.env.LEDGER_REVIEWER_HASH=await createVerifier(password);
 }
 await provision();
-delete process.env.HINDSIGHT_API_KEY;
+// The default demo remains local. Live writes require an explicitly separate bank.
+const live=process.argv.includes('--live');
+if(live || process.argv.includes('--gemini')){
+  process.env.LEDGER_LLM_PROVIDER='gemini';
+  process.env.GEMINI_MODEL=process.env.GEMINI_MODEL?.trim() || 'gemini-3.1-flash-lite';
+  if(!process.env.GEMINI_API_KEY?.trim())throw Error('Gemini judge mode requires GEMINI_API_KEY.');
+}
+if(live){
+  const bank=process.env.HINDSIGHT_TEST_BANK_ID?.trim();
+  const original=process.env.HINDSIGHT_BANK_ID?.trim();
+  if(!original || !bank || bank.toLowerCase()===original.toLowerCase() || !process.env.JUDGE_DB?.trim())
+    throw Error('Live judging requires distinct original and test bank IDs and explicit JUDGE_DB.');
+  const key=process.env.HINDSIGHT_TEST_API_KEY?.trim();
+  if(!key || key===process.env.HINDSIGHT_API_KEY?.trim())
+    throw Error('Live judging requires a dedicated HINDSIGHT_TEST_API_KEY.');
+  process.env.HINDSIGHT_BANK_ID=bank;
+  process.env.HINDSIGHT_API_KEY=key;
+}else delete process.env.HINDSIGHT_API_KEY;
 process.env.HOST='127.0.0.1';
 process.env.PORT=process.env.JUDGE_PORT || '3002';
 process.env.LEDGER_DB=process.env.JUDGE_DB || 'judge.sqlite';
