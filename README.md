@@ -125,7 +125,7 @@ Use the same POST /api/invoices endpoint with the usual id, vendor, vendorId, po
 - `server.mjs` validates structured JSON, records exact ID duplicates, and stores outcomes and audit events. The reviewer supplies a reference. Reviewer mode authenticates the operator. In the unconfigured local demo, synthetic outcome verification remains available. The app does not fetch proof from a warehouse.
 - `hindsight.mjs` sends vendor-tagged summaries and resolves recalled IDs through locally verified, synced, unexpired cases. Observation lifetime is 90 days.
 - `public/` contains the workspace. `test/workflow.test.mjs` exercises rules, HTTP behavior and a simulated Hindsight service. The automated tests run independently of cloud access.
-- PDF/OCR, LLM tool calling, policy promotion, Reflect prevention and fuzzy duplication are outside this build.
+- OCR, policy promotion, Reflect prevention and fuzzy duplication are outside this build.
 
 ## Verification on December 17, 2026
 
@@ -176,3 +176,34 @@ POST /api/invoices/:id/insights accepts only the current review version and requ
 With a trusted dedicated Hindsight bank, two or more synced cases enable one low-budget Reflect request using up to eight source IDs. The deployed v1 schema supports include.facts and response_schema. A constrained explanation is displayed only if the returned citations match the returned facts and locally eligible IDs. Remote prose, counts and unsupported citations are discarded. The summary may cite a subset of the locally counted cases. A failed request leaves local counts available.
 
 HINDSIGHT_REFLECT_TIMEOUT_MS defaults to 30000 (100–60000). Limits per server process are six refreshes per minute, two concurrent vendors and one active request per vendor. Requests above 200 scoped history records or 64 KiB of output are rejected. The interface shows only synthetic demonstration data. Use a separate database and bank for each environment.
+
+## Stage 8 · Reviewed PDF import
+
+Use Node 24 and run `npm.cmd ci` after updating. Start the local reviewer walkthrough above with a fresh `JUDGE_DB` (use `:memory:` for a disposable demo). PDF extraction is local and needs no provider key.
+
+1. Sign in, choose **Upload Invoice** and download the generated sample PDF. Select it in the file picker.
+2. Inspect invoice INV-8201, vendor, date, order, three rows and INR 537500.00. Edit the monitor description to “External display” if needed. Check each amount, then tick the reviewer checkbox and select **Confirm Import**.
+3. Open **View imported invoice**. The original PO-5200 records give 15 monitors received against 20 billed and 30 keyboards received against 25 billed. The lines must remain independent. Run investigation and inspect the hold and audit history.
+4. Importing the same number again is rejected. Review decisions remain separate and no settlement can occur.
+
+### Input contract
+
+Text PDFs only. Each header uses one line with a colon. Use six pipe-separated fields per item, one physical text line per row. Examples of supported fields for the second sample order follow.
+
+```text
+Invoice: INV-8202
+Vendor: Orion Office Systems
+PO: PO-2250
+Date: 2026-12-18
+Line | SKU | Description | Qty | Unit INR | Total INR
+LAP-14 | LAP-14 | Office laptop | 30 | 30000.00 | 900000.00
+Total: 900000.00
+```
+
+The two built-in sample order snapshots (PO-2250 and PO-5200) supply the original PO, receipt, shipment and due-date fields. Only the invoice billing fields come from the reviewed preview. Prices and totals are positive decimal INR with up to two decimal places and no separators. Integer paise and whole quantities are checked exactly. Unsupported layouts, scans, encryption, tax/discount adjustments and additional currencies require separate processing. Check the source manually for omitted or misread content. This is a synthetic judging workflow, not a general PDF authenticity check.
+
+### Security and lifecycle
+
+POST /api/pdf/preview takes an application/pdf body. POST /api/pdf/confirm accepts the draft ID, explicit confirmation and reviewed data as JSON. Both require an authenticated same-origin reviewer and CSRF token. No filename or remote document URL is accepted. A separate Node process uses the bundled unpdf reader with restricted file access, no inherited credentials, no fetch, a 96 MiB old-space cap, RSS watchdog and eight-second deadline. The watchdog is a best-effort resource guard, not an OS-level sandbox. Limits are 2 MiB, five pages, 32,000 text characters, 12 rows and two concurrent uploads. Confirmation uses the existing 8 KiB JSON limit.
+
+PDF bytes are never stored. The session-bound preview handle expires after 15 minutes. Successful confirmation stores the corrected invoice and line metadata, invoice date, total and source digest in the existing SQLite import record. The audit includes reviewer confirmation. Uploaded documents never go to a model. Separate optional AI investigations use the existing scoped projections.

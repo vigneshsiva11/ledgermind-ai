@@ -39,18 +39,18 @@ export function reviewers() {
     const current=session(req);
     return {enabled, reviewer:current?.reviewer ?? null, csrf:current?.csrf ?? null};
   }
-  function checkOrigin(req) {
+  function checkOrigin(req,type='application/json') {
     const origin='http://'+req.headers.host;
     if (req.headers.origin!==origin || (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site']!=='same-origin'))
       throw new RequestError(403,'Use the same LedgerMind origin.');
-    if (req.headers['content-type']?.split(';')[0].trim().toLowerCase()!=='application/json')
-      throw new RequestError(415,'Expected application/json.');
+    if (req.headers['content-type']?.split(';')[0].trim().toLowerCase()!==type)
+      throw new RequestError(415,'Expected '+type+'.');
   }
-  function authorize(req) {
+  function authorize(req,type) {
     if (!enabled) throw new RequestError(403,'Review is disabled. Configure a reviewer first.');
     const current=session(req);
     if (!current) throw new RequestError(401,'Reviewer sign-in required.');
-    checkOrigin(req);
+    checkOrigin(req,type);
     if (req.headers['x-csrf-token']!==current.csrf) throw new RequestError(403,'Invalid session token. Reload the workspace.');
     return current.reviewer;
   }

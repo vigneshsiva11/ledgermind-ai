@@ -26,7 +26,7 @@ async function start(env={}) {
   async function request(path,body,session={},headers={}) {
     const response=await fetch(origin+path,{method:body===undefined?'GET':'POST',
       headers:{origin,'content-type':'application/json',...session,...headers},
-      body:body===undefined?undefined:typeof body==='string'?body:JSON.stringify(body)});
+      body:body===undefined?undefined:Buffer.isBuffer(body)||typeof body==='string'?body:JSON.stringify(body)});
     const data=await response.json();
     return {data,status:response.status,cookie:response.headers.get('set-cookie')};
   }
@@ -548,5 +548,58 @@ test('insights persist through SQLite restart and do not change records or decis
     assert.deepEqual(first.patterns[0].sources,next.patterns[0].sources);
     assert.deepEqual(await review('INV-1082',c,user),before);
     assert.equal((await c.request('/api/invoices/INV-1082/audit',undefined,user)).data.events.length,0);
+  }finally{await c.stop();await rm(dir,{recursive:true,force:true});}
+});
+
+test('PDF upload and confirmation enforce auth, CSRF, origin, MIME and size',async()=>{
+  const {samplePdf}=await import('../sample-pdf.mjs');
+  const path='/api/pdf/preview',bytes=samplePdf(),mime={'content-type':'application/pdf'};
+  assert.equal((await api.request(path,bytes,{},mime)).status,401);
+  assert.equal((await api.request(path,bytes,{cookie:session.cookie},mime)).status,403);
+  assert.equal((await api.request(path,bytes,session,{...mime,origin:'https://other.invalid'})).status,403);
+  assert.equal((await api.request(path,bytes,session)).status,415);
+  assert.equal((await api.request(path,Buffer.from('not a PDF'),session,mime)).status,400);
+  assert.equal((await api.request(path,Buffer.alloc(2097153),session,mime)).status,413);
+  assert.equal((await api.request('/api/pdf/confirm',{})).status,401);
+});
+
+test('PDF correction, explicit confirmation, matching, duplicates and SQLite restart',async()=>{
+  const {example,samplePdf}=await import('../sample-pdf.mjs');
+  const dir=await mkdtemp(join(tmpdir(),'pdf-'));
+  const env={LEDGER_DB:join(dir,'test.sqlite')};
+  let c=await start(env);
+  try{
+    const user=await c.login();
+    const preview=()=>c.request('/api/pdf/preview',samplePdf(example.slice(1)),user,{'content-type':'application/pdf'});
+    const first=await preview();
+    assert.equal(first.status,200);
+    const body=first.data;
+    const confirm=()=>c.request('/api/pdf/confirm',body,user);
+    assert.equal((await confirm()).status,400);
+    body.confirmed=true;
+    assert.equal((await confirm()).status,400);
+    body.data.id='INV-8201';
+    body.data.total='1';
+    assert.equal((await confirm()).status,400);
+    assert.equal((await c.request(endpoint('INV-8201'))).status,404);
+    body.data.total='537500.00';
+    const result=await confirm();
+    assert.equal(result.status,201);
+    const i=result.data.invoice;
+    assert.equal(i.lineResults[1].received,15);
+    assert.equal(i.lineResults[1].classification,'QUANTITY_MISMATCH');
+    assert.equal(i.review.state,'ON_HOLD');blocked(i.review);
+    assert.equal((await confirm()).status,409);
+    body.draft=(await preview()).data.draft;
+    assert.equal((await confirm()).status,409);
+    await c.stop();c=await start(env);
+    const auth=await c.login();
+    const loaded=(await c.request('/api/invoices',undefined,auth)).data.invoices.find(x=>x.id===i.id);
+    assert.equal((await c.request('/api/invoices')).data.invoices.some(x=>x.id===i.id),false);
+    assert.equal((await c.request(endpoint(i.id))).status,404);
+    assert.deepEqual(loaded.pdf,i.pdf);assert.deepEqual(loaded.lineResults,i.lineResults);
+    blocked(loaded.review);
+    const trace=(await c.request('/api/invoices/'+i.id+'/audit',undefined,auth)).data.events;
+    for(const event of ['pdf.confirmed','intake.duplicate','intake.imported'])assert.ok(trace.some(e=>e.event===event));
   }finally{await c.stop();await rm(dir,{recursive:true,force:true});}
 });

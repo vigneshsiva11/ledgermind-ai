@@ -29,6 +29,8 @@ async function request(path,options={}) {
   const body = await response.json();
   if (response.status===401 && session.reviewer) {
     session={enabled:true};
+    if(pdf.open)pdf.close();
+    if(invoices.some(row=>row.pdf)){location.reload();throw Error('Sign in again.');}
     for (const row of invoices) if (row.review) delete row.review.history;
     traces.clear();
     renderSession();renderDetail();
@@ -38,6 +40,7 @@ async function request(path,options={}) {
 }
 const post = (path, body) => request(path,{method:'POST',headers:{'content-type':'application/json',...(session.csrf?{'x-csrf-token':session.csrf}:{})},body:body?JSON.stringify(body):undefined});
 function renderSession() {
+  document.querySelector('#pdf-open').disabled=!session.reviewer;
   document.querySelector('#invoice-file').disabled=locked();
   if (!session.enabled) {
     reviewer.innerHTML='<p class="sub">Reviewer actions disabled. Start the reviewer workspace to make simulated decisions.</p>';
@@ -291,7 +294,7 @@ function traceItems(events) {
   if(!events.length)return '<li>No activity recorded yet.</li>';
   return [...events].reverse().map(e=>{
     let d={};try{d=JSON.parse(e.detail)||{};}catch{}
-    const title={'receipt.SUBMITTED':'Receipt submitted','receipt.VERIFIED':'Receipt verified','receipt.REJECTED':'Receipt rejected',
+    const title={'pdf.confirmed':'PDF confirmed by reviewer','receipt.SUBMITTED':'Receipt submitted','receipt.VERIFIED':'Receipt verified','receipt.REJECTED':'Receipt rejected',
       'receipt.reconciled':'Matching recalculated','review.decision':{approve:'Invoice approved for simulation',request_evidence:'Evidence requested',reject:'Invoice rejected'}[d.action],
       'receipt.sync':'Memory sync updated','receipt.queued':'Resolution saved','memory.sync':'Outcome sync updated',
       'investigation.complete':'Investigation completed','intake.imported':'Invoice imported','intake.duplicate':'Duplicate blocked','outcome.verified':'Outcome recorded'}[e.event];
@@ -418,6 +421,75 @@ document.querySelector('#invoice-file').addEventListener('change',async event=>{
   }catch(error){message(error.message,true);}
   finally {input.value='';}
 });
+const pdf=document.querySelector('#pdf'), picker=document.querySelector('#pdf-file');
+const preview=document.querySelector('#pdf-preview'), pdfStatus=document.querySelector('#pdf-status');
+let draft, pdfBusy=false;
+const headers={id:'Invoice number',vendor:'Vendor',po:'Purchase order',date:'Invoice date',total:'Invoice total (INR)'};
+const columns={lineId:'PO line',sku:'Item ID',description:'Description',quantity:'Quantity',unit:'Unit INR',amount:'Total INR'};
+function pdfMessage(text,error=false){
+  pdfStatus.className=error?'notice error':'notice';
+  pdfStatus.textContent=text;
+}
+function reading(busy){
+  pdfBusy=busy;
+  picker.disabled=busy;
+  pdf.querySelector('progress').hidden=!busy;
+  pdf.querySelectorAll('button,input').forEach(el=>el.disabled=busy);
+}
+function drawPreview(data){
+  const field=(key,label,value)=>'<label>'+label+'<input required name="'+key+'" value="'+escape(value)+'" placeholder="Required"></label>';
+  preview.innerHTML='<div class="pdf-head">'+Object.entries(headers).map(([k,l])=>field(k,l,data[k])).join('')+'</div>'
+    +'<h3>Invoice lines</h3><div class="table-wrap"><table><thead><tr>'+Object.values(columns).map(l=>'<th>'+l+'</th>').join('')+'</tr></thead><tbody>'
+    +data.items.map((item,n)=>'<tr>'+Object.entries(columns).map(([k,l])=>'<td>'+field(n+'-'+k,l+' · '+(n+1),item[k])+'</td>').join('')+'</tr>').join('')
+    +'</tbody></table></div><p class="sub">Check every field against the PDF. Order and receipt data come from existing records. Import keeps payment blocked.</p>'
+    +'<label class="attest"><input type="checkbox" required name="confirm"> I checked the invoice and all line amounts.</label>'
+    +'<button class="primary">Confirm Import</button>';
+  preview.hidden=false;
+  pdfMessage(preview.querySelector('input:not([type=checkbox]):placeholder-shown')?'Complete the missing fields.':'Review the extracted values before confirming.');
+}
+document.querySelector('#pdf-open').addEventListener('click',()=>{
+  picker.value='';preview.innerHTML='';preview.hidden=true;draft=null;
+  pdfMessage('Upload a PDF to preview it. No invoice has been saved.');
+  pdf.showModal();picker.focus();
+});
+document.querySelector('#pdf-close').addEventListener('click',()=>pdf.close());
+pdf.addEventListener('cancel',e=>{if(pdfBusy)e.preventDefault();});
+picker.addEventListener('change',async()=>{
+  const file=picker.files[0];
+  if(!file||pdfBusy)return;
+  preview.hidden=true;preview.innerHTML='';draft=null;
+  reading(true);pdfMessage('Uploading and extracting invoice fields…');
+  try{
+    if(file.type!=='application/pdf'||file.size>2097152)throw Error('Choose a PDF up to 2 MiB.');
+    if(await file.slice(0,5).text()!=='%PDF-')throw Error('Invalid PDF signature.');
+    const result=await request('/api/pdf/preview',{method:'POST',headers:{'content-type':'application/pdf','x-csrf-token':session.csrf},body:file});
+    draft=result.draft;
+    drawPreview(result.data);
+  }catch(error){pdfMessage(error.message,true);}
+  finally{reading(false);if(!draft)picker.value='';}
+});
+preview.addEventListener('input',e=>{
+  if(e.target.name!=='confirm')preview.elements.confirm.checked=false;
+});
+preview.addEventListener('submit',async e=>{
+  e.preventDefault();
+  if(pdfBusy||!draft||!preview.elements.confirm.checked)return;
+  const values=new FormData(preview);
+  const read=(fields,prefix='')=>Object.fromEntries(Object.keys(fields).map(k=>[k,values.get(prefix+k)]));
+  const data={...read(headers),items:Array.from(preview.querySelectorAll('tbody tr'),(_,n)=>read(columns,n+'-'))};
+  reading(true);pdfMessage('Validating corrected fields…');
+  try{
+    const {invoice}=await post('/api/pdf/confirm',{draft,confirmed:true,data});
+    draft=null;pdf.close();invoices.push(invoice);activeId=invoice.id;
+    search.value='';filter.value='';renderQueue();renderDetail();
+    message('Imported '+invoice.id+'. Payment remains blocked.');
+    notice.querySelector('p').insertAdjacentHTML('beforeend',' <a href="#detail">View imported invoice</a>');
+    notice.scrollIntoView({block:'nearest'});
+    await refreshTrace(invoice.id).catch(()=>message('Imported. Reload to view history.',true));
+  }catch(error){pdfMessage(error.message,true);pdfStatus.scrollIntoView({block:'nearest'});}
+  finally{reading(false);}
+});
+
 document.querySelector('nav').addEventListener('click',e=>{
   if(e.target.closest('a')?.hash==='#insights')detail.querySelector('#insights').open=true;
   if(e.target.closest('a')?.hash==='#decision-trace')detail.querySelector('#decision-trace').open=true;

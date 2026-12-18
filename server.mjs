@@ -1,3 +1,5 @@
+import {samplePdf} from './sample-pdf.mjs';
+import {limit,extract,issueDraft,confirmDraft} from './pdf.mjs';
 import {classify,provenanceStore,recalledIds} from './trust.mjs';
 import {insightService} from './insights.mjs';
 import {createAgent,providerConfig,available} from './agent.mjs';
@@ -81,15 +83,18 @@ function send(res, status, payload) {
   res.writeHead(status, {'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});
   res.end(JSON.stringify(payload));
 }
-async function bodyOf(req) {
+async function bytesOf(req,max) {
   let bytes=0;
   const chunks=[];
   for await (const chunk of req) {
     bytes+=chunk.length;
-    if (bytes>8192) throw new RequestError(413,'Request is too large.');
+    if (bytes>max) throw new RequestError(413,'Request is too large.');
     chunks.push(chunk);
   }
-  const text=Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
+}
+async function bodyOf(req) {
+  const text=(await bytesOf(req,8192)).toString('utf8');
   if (text.includes('\uFFFD')) throw new RequestError(400,'Invalid text encoding.');
   return JSON.parse(text);
 }
@@ -116,6 +121,7 @@ async function readMemory(invoice) {
   } catch { return {mode:'unavailable',records:[]}; }
 }
 const assets = new Map([['/',['index.html','text/html']],['/app.js',['app.js','text/javascript']],['/style.css',['style.css','text/css']],['/sample-lines.json',['sample-lines.json','application/json']],['/sample-invoice.json',['sample-invoice.json','application/json']]]);
+let uploads=0;
 const server = createServer(async (req,res) => {
   try {
     const actualPort=server.address().port;
@@ -130,6 +136,24 @@ const server = createServer(async (req,res) => {
     if (req.method==='POST' && path==='/api/login') return send(res,200,await auth.login(req,res,await bodyOf(req)));
     if (req.method==='POST' && path==='/api/logout') return send(res,200,auth.logout(req,res));
     const signedIn=Boolean(auth.info(req).reviewer);
+    if(req.method==='GET' && path==='/sample-invoice.pdf'){
+      res.writeHead(200,{'content-type':'application/pdf','content-disposition':'attachment; filename="example.pdf"'});
+      return res.end(samplePdf());
+    }
+    if(req.method==='POST' && path==='/api/pdf/preview'){
+      const authorize=()=>auth.authorize(req,'application/pdf');
+      authorize();
+      if(uploads>=2)throw new RequestError(429,'PDF reader busy. Try again shortly.');
+      if(Number(req.headers['content-length'])>limit)throw new RequestError(413,'PDF exceeds 2 MiB.');
+      uploads++;
+      try{
+        req.setTimeout(15000,()=>req.destroy());
+        const bytes=await bytesOf(req,limit);
+        const data=await extract(bytes);
+        authorize();
+        return send(res,200,{data,draft:issueDraft(bytes,auth.info(req).csrf)});
+      }finally{uploads--;}
+    }
     if (auth.enabled && req.method==='POST') auth.authorize(req);
     if (req.method === 'GET' && assets.has(path)) {
       const [file,type] = assets.get(path);
@@ -137,9 +161,13 @@ const server = createServer(async (req,res) => {
       res.writeHead(200,{'content-type':type+'; charset=utf-8','x-content-type-options':'nosniff','content-security-policy':"default-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"});
       return res.end(data);
     }
-    if (req.method === 'POST' && path === '/api/invoices') {
-      const input = await bodyOf(req);
-      if (auth.enabled) auth.authorize(req);
+    if (req.method === 'POST' && (path === '/api/invoices'||path==='/api/pdf/confirm')) {
+      const fromPdf=path==='/api/pdf/confirm';
+      if(fromPdf)auth.authorize(req);
+      const body=await bodyOf(req);
+      const reviewer=auth.enabled?auth.authorize(req):null;
+      const preview=fromPdf?confirmDraft(body,auth.info(req).csrf):null;
+      const input=preview?preview.input:body;
       const structured = input && ['lines','poLines','receipts'].some(key=>Object.hasOwn(input,key));
       const strings = ['id','vendor','vendorId','po','due','shipment'];
       if (!structured) strings.push('sku');
@@ -158,20 +186,23 @@ const server = createServer(async (req,res) => {
       const keys = structured ? strings : [...strings,...matchAmounts];
       const data = Object.fromEntries(keys.map(key=>[key,input[key]]));
       if (structured) Object.assign(data,lineInput(input));
+      if(preview)data.pdf=preview.metadata;
       const invoice = prepare(data);
       db.exec('BEGIN IMMEDIATE');
       try {
         evidence.guardImport(data);
         db.prepare('INSERT INTO imported_invoices VALUES (?,?)').run(invoice.id,JSON.stringify(data));
+        if(preview)audit(invoice.id,'pdf.confirmed',{reviewer,sha256:data.pdf.sha256,totalPaise:data.pdf.totalPaise});
         db.exec('COMMIT');
       } catch(error){db.exec('ROLLBACK');throw error;}
+      preview?.consume();
       register(data,invoice);
       audit(invoice.id,'intake.imported',{flags:validate(invoice).map(f=>f.code)});
       return send(res,201,{invoice:{...invoice,flags:validate(invoice),verified:false,review:reviews.inspect(invoice,signedIn)}});
     }
     if (req.method === 'GET' && path === '/api/invoices') {
       const lookup = db.prepare('SELECT * FROM cases WHERE invoiceId=?');
-      const rows = [...invoices.values()].map(invoice => {
+      const rows = [...invoices.values()].filter(i=>signedIn || !i.pdf).map(invoice => {
         const record=lookup.get(invoice.id);
         const verification=record && {caseId:record.caseId,sync:record.sync,reference:record.reference};
         return {...invoice, flags:validate(invoice), verified:Boolean(record && trust.link(record).decision), verification,review:reviews.inspect(invoice,signedIn)};
@@ -180,7 +211,7 @@ const server = createServer(async (req,res) => {
     }
     const route = path.match(/^\/api\/invoices\/(INV-\d+)\/(investigate|verify|audit|retry|review|evidence|sync-resolution|ai|insights)$/);
     let invoice = route && invoices.get(route[1]);
-    if (!invoice) return send(res,404,{error:'Route not found.'});
+    if (!invoice || (invoice.pdf && !signedIn)) return send(res,404,{error:'Route not found.'});
     if(req.method==='POST' && ['evidence','sync-resolution'].includes(route[2])){
       const body=await bodyOf(req);
       const user=auth.authorize(req);

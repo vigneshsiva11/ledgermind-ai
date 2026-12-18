@@ -8,9 +8,18 @@
 <section class="summary" id="summary" aria-label="Invoice totals"></section>
 <div id="notice" role="status" aria-live="polite"></div>
   <div class="workspace">
-    <aside class="panel queue" id="invoices"><div class="panel-title"><h2>Invoice queue</h2><span id="count"></span></div><input id="search" aria-label="Search invoices" type="search" placeholder="Search invoice, vendor or PO"><select aria-label="Filter by review status" id="filter"><option value="">All review states</option><option value="PENDING_REVIEW">Pending review</option><option value="ON_HOLD">On hold</option><option value="NEEDS_EVIDENCE">Needs evidence</option><option value="APPROVED">Approved</option><option value="REJECTED">Rejected</option></select><div id="queue" aria-label="Invoice records"></div><div class="import"><a href="/sample-invoice.json" download>Download sample JSON</a><a href="/sample-lines.json" download>Download multi-line sample</a><label for="invoice-file">Import invoice JSON</label><input id="invoice-file" type="file" accept=".json,application/json"></div></aside>
+    <aside class="panel queue" id="invoices"><div class="panel-title"><h2>Invoice queue</h2><span id="count"></span></div><input id="search" aria-label="Search invoices" type="search" placeholder="Search invoice, vendor or PO"><select aria-label="Filter by review status" id="filter"><option value="">All review states</option><option value="PENDING_REVIEW">Pending review</option><option value="ON_HOLD">On hold</option><option value="NEEDS_EVIDENCE">Needs evidence</option><option value="APPROVED">Approved</option><option value="REJECTED">Rejected</option></select><div id="queue" aria-label="Invoice records"></div><button type="button" id="pdf-open" class="primary" disabled>Upload Invoice</button><div class="import"><a href="/sample-invoice.json" download>Download sample JSON</a><a href="/sample-lines.json" download>Download multi-line sample</a><label for="invoice-file">Import invoice JSON</label><input id="invoice-file" type="file" accept=".json,application/json"></div></aside>
     <section class="panel detail" id="detail" tabindex="-1" aria-label="Invoice detail"><p>Loading invoice records…</p></section>
   </div>
 </main></div>
+<dialog id="pdf" aria-labelledby="pdf-title">
+  <div class="section-head"><h2 id="pdf-title">PDF Import</h2><button id="pdf-close" class="secondary">Close</button></div>
+  <p>Choose a text invoice · INR · 2 MiB maximum · Up to 5 pages</p>
+  <a href="/sample-invoice.pdf" download>Download sample PDF</a>
+  <label>Invoice PDF<input id="pdf-file" type="file" accept=".pdf,application/pdf"></label>
+  <progress hidden aria-label="Reading invoice"></progress>
+  <p role="status" id="pdf-status"></p>
+  <form id="pdf-preview" hidden></form>
+</dialog>
 </body>
 </html>
