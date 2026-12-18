@@ -115,3 +115,9 @@ nav svg{display:none}main{padding:10px}.compare{grid-template-columns:1fr}
 .balances th:nth-child(2){width:18%}
 }
 #ai-result{white-space:pre-line;margin-top:10px;line-height:1.7}.advisory{border-left:3px solid #8196b3;padding-left:14px}
+#insights[open]{background:#f7f9fc;padding:16px;border-radius:10px}
+#insights p,#insights button,#insight-result{margin-top:10px}
+.pattern{padding:14px;border:1px solid var(--line);border-radius:10px;background:white}
+.pattern h4{margin:8px 0 2px}
+.pattern ul{padding-left:18px}
+#insights small{color:var(--muted)}

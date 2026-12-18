@@ -513,3 +513,40 @@ test('AI route checks identity, CSRF, origin, version and provider without write
   assert.equal((await api.request(path,body,session)).status,503);
   assert.deepEqual(await review(id),before);
 });
+test('insights API enforces reviewer, origin, CSRF, version, scope and immutable state',async()=>{
+  const id='INV-1082',path='/api/invoices/'+id+'/insights',before=await review(id);
+  const body={version:before.version};
+  assert.equal((await api.request(path,body)).status,401);
+  assert.equal((await api.request(path,body,{cookie:session.cookie})).status,403);
+  assert.equal((await api.request(path,body,session,{origin:'https://other.invalid'})).status,403);
+  assert.equal((await api.request(path,{...body,vendorId:'other'},session)).status,400);
+  assert.equal((await api.request(path,{version:'stale'},session)).status,409);
+  assert.equal((await api.request(path,body,session)).status,200);
+  assert.deepEqual(await review(id),before);
+  blocked(before);
+});
+test('insights persist through SQLite restart and do not change records or decision audit',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'insights-'));
+  const env={LEDGER_DB:join(dir,'test.sqlite')};
+  let c=await start(env);
+  try{
+    let user=await c.login();
+    const post=async(path,body)=>c.request('/api/invoices'+path,body,user);
+    const source={...fixtures[0],id:'INV-7101',po:'PO-7101'};
+    assert.equal((await post('',source)).status,201);
+    for(const i of [fixtures[0],source]){
+      assert.equal((await post('/'+i.id+'/verify',{outcome:'partial_delivery',reference:'SHIP-'+i.id.slice(4)})).status,201);
+    }
+    const before=await review('INV-1082',c,user);
+    const inspect=async()=> (await post('/INV-1082/insights',{version:before.version})).data;
+    const first=await inspect();
+    assert.equal(first.status,'unavailable');
+    assert.equal(first.patterns[0].count,2);
+    await c.stop();c=await start(env);user=await c.login();
+    const next=await inspect();
+    assert.equal(first.patterns[0].id,next.patterns[0].id);
+    assert.deepEqual(first.patterns[0].sources,next.patterns[0].sources);
+    assert.deepEqual(await review('INV-1082',c,user),before);
+    assert.equal((await c.request('/api/invoices/INV-1082/audit',undefined,user)).data.events.length,0);
+  }finally{await c.stop();await rm(dir,{recursive:true,force:true});}
+});

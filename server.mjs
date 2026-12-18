@@ -1,4 +1,5 @@
 import {classify,provenanceStore,recalledIds} from './trust.mjs';
+import {insightService} from './insights.mjs';
 import {createAgent,providerConfig,available} from './agent.mjs';
 import {createServer} from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
@@ -74,6 +75,7 @@ const reviews=reviewStore(db,id=>{
     throw new RequestError(409,'Invoice data changed. Refresh the server and recheck the records.');
   return invoice;
 },evidence);
+const insights=insightService(hindsight);
 const trust=provenanceStore(db,invoices,reviews);
 function send(res, status, payload) {
   res.writeHead(status, {'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});
@@ -176,7 +178,7 @@ const server = createServer(async (req,res) => {
       });
       return send(res,200,{invoices:rows,session:auth.info(req),aiProvider:llm.provider,aiAvailable:available(llm),mode:hindsight.configured?'hindsight':'local'});
     }
-    const route = path.match(/^\/api\/invoices\/(INV-\d+)\/(investigate|verify|audit|retry|review|evidence|sync-resolution|ai)$/);
+    const route = path.match(/^\/api\/invoices\/(INV-\d+)\/(investigate|verify|audit|retry|review|evidence|sync-resolution|ai|insights)$/);
     let invoice = route && invoices.get(route[1]);
     if (!invoice) return send(res,404,{error:'Route not found.'});
     if(req.method==='POST' && ['evidence','sync-resolution'].includes(route[2])){
@@ -188,6 +190,19 @@ const server = createServer(async (req,res) => {
         throw new RequestError(409,'No current approved resolution to synchronize.');
       await evidence.sync(invoice.id);
       return send(res,200,{review:reviews.inspect(invoice,true)});
+    }
+    if(req.method==='POST' && route[2]==='insights'){
+      const body=await bodyOf(req);
+      auth.authorize(req);
+      if(!body || Object.keys(body).length!==1 || typeof body.version!=='string')
+        throw new RequestError(400,'Only the selected invoice version is accepted.');
+      const authorize=()=>{
+        auth.authorize(req);
+        if(reviews.inspect(invoice).version!==body.version)throw new RequestError(409,'Records changed. Reload before refreshing insights.');
+      };
+      const result=await insights(invoice,()=>({current:evidence.effective(invoice),
+        records:cases(invoice.vendorId).map(trust.link)}),authorize);
+      return send(res,200,result);
     }
     if(req.method==='POST' && route[2]==='ai'){
       const body=await bodyOf(req);

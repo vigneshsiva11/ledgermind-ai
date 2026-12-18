@@ -208,6 +208,33 @@ function resolutionPanel(i){
     +'</section>';
 }
 let aiProvider, aiAvailable=false, aiBusy=false;
+function insightPanel(i){
+  return '<details id="insights" class="section"><summary>Insights · '+escape(i.vendor)+'</summary>'
+    +'<p class="sub">Historical insight — advisory only. Synthetic demo · Last 90 days</p>'
+    +'<p>Current records determine matching. Verified history supplies the counts. Reflect interprets the cited cases only.</p>'
+    +'<button class="secondary" id="reflect" '+(session.reviewer?'':'disabled')+'>Refresh insights</button>'
+    +'<div role="status" id="insight-result">'+(session.reviewer?'Check for repeated outcomes across other invoices.':'Sign in to inspect verified patterns.')+'</div></details>';
+}
+async function refreshInsights(button){
+  const row=invoices.find(i=>i.id===activeId);
+  if(button.disabled||!session.reviewer)return;
+  const output=detail.querySelector('#insight-result');
+  output.textContent='Checking local provenance and Hindsight sources…';
+  button.disabled=true;
+  try{
+    const data=await post('/api/invoices/'+row.id+'/insights',{version:row.review.version});
+    const cards=data.patterns.map(p=>'<article class="pattern"><span class="tag">VERIFIED · Informational</span>'
+      +'<h4>'+escape(p.category)+' · '+p.count+' verified invoices</h4>'
+      +'<small>'+escape(p.id)+' · '+escape(p.vendorId)+' · '+escape(p.since.slice(0,10))+' to '+escape(p.until.slice(0,10))+' UTC</small>'
+      +'<ul>'+p.sources.map(s=>'<li>'+escape(s.invoiceId)+' · '+escape(s.caseId)+' · '+escape(s.po)+' · '+escape(s.lines.join(', '))+'</li>').join('')+'</ul>'
+      +'<strong>Hindsight Reflect</strong><p>'+(data.reflection?escape(data.reflection.summary)+'<br>Sources · '+data.reflection.cases.map(escape).join(', '):
+        'Reflect unavailable or insufficient synced sources. Only local counts are shown.')+'</p></article>').join('');
+    output.innerHTML=(cards||'<p>No recurring pattern. At least two independent verified cases must agree.</p>')
+      +(data.excluded.length?'<p class="sub">Excluded · '+data.excluded.map(e=>escape(e.caseId)+' ('+escape(e.trust)+')').join(', ')+'</p>':'')
+      +'<small>Last refreshed · '+escape(new Date(data.refreshedAt).toLocaleString())+'</small>';
+  }catch(error){output.textContent=error.message+' Retry after refreshing the workspace.';}
+  finally{button.disabled=false;}
+}
 function advisory(i){
   return '<section class="section advisory"><div class="section-head"><h3>AI Investigation · '+escape(i.id)+'</h3><span class="tag">Advisory only · '+(aiProvider==='gemini'?'Gemini':aiProvider==='openai'?'OpenAI':'Unavailable')+'</span></div>'
     +'<button id="ask-ai" class="secondary" '+(!aiAvailable||!session.reviewer||aiBusy?'disabled':'')+'>Investigate with AI</button>'
@@ -249,7 +276,7 @@ function renderDetail() {
       +(result.override?'<p class="notice">Historical partial deliveries were recalled. The current closed shipment took precedence.</p>':'')
       +(result.mode==='unavailable'?'<p class="notice error">Live recall failed. Only current records were used.</p>':'')
       :'<p class="sub">Run both investigations against the same current records and compare the suggested next action.</p>')
-    +'</section><div id="memory">'+(result ? evidenceView(result,outcome,events) : '<p class="sub">Memory insights will appear after investigation.</p>')+'</div>'+advisory(i)+reviewPanel(i.review)+resolutionPanel(i)
+    +'</section><div id="memory">'+(result ? evidenceView(result,outcome,events) : '<p class="sub">Memory insights will appear after investigation.</p>')+'</div>'+insightPanel(i)+advisory(i)+reviewPanel(i.review)+resolutionPanel(i)
     +'<section class="section"><div class="section-head"><h3>Verify outcome</h3></div>'
     +(locked()?'<p class="sub">Sign in to verify outcomes.</p>':outcome?.unverified?'<p>Unverified observation. Reviewer provenance is missing.</p>':i.verified?'<p class="sub">Verified outcome recorded.'+(outcome?' Case '+escape(outcome.caseId)+' · '+escape(outcome.reference)+' · Memory '+escape(outcome.sync)+'.':'')+'</p>'+(currentMode==='hindsight'?'<button class="secondary" id="retry">Check or retry memory sync</button>':'')
       :i.review?.resolution?.items.length?'<p>Resolution memory follows authorized approval.</p>':i.lineResults && i.flags.length?'<p class="notice">Manual review required. Resolve flagged lines before recording an invoice-wide outcome.</p>'
@@ -288,6 +315,7 @@ queue.addEventListener('click',async event=>{
   try{await refreshTrace(activeId);}catch(error){message(error.message,true);}
 });
 detail.addEventListener('click',async event=>{
+  if(event.target.id==='reflect')return refreshInsights(event.target);
   if(event.target.id==='ask-ai')return askAI();
   if(event.target.closest('a[href="#decision-trace"]')) detail.querySelector('#decision-trace').open=true;
   if (!['investigate','retry'].includes(event.target.id)) return;
@@ -391,6 +419,7 @@ document.querySelector('#invoice-file').addEventListener('change',async event=>{
   finally {input.value='';}
 });
 document.querySelector('nav').addEventListener('click',e=>{
+  if(e.target.closest('a')?.hash==='#insights')detail.querySelector('#insights').open=true;
   if(e.target.closest('a')?.hash==='#decision-trace')detail.querySelector('#decision-trace').open=true;
 });
 try {
