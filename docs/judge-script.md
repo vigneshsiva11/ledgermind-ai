@@ -19,3 +19,5 @@ Refresh insights. “Two distinct invoices support this pattern. You can trace C
 
 **1:30–2:00 · Human review → Evidence**
 Request evidence with a reason. Submit 15 units for LAP-14 with GRN-9001 and a receipt description. Record the check, attest and verify. “The original receipt stays at 45. Effective receipts reach 60. Even an exact match awaits a separate decision.” Approve and open Audit history. “Eligibility is simulated. Execution remains NOT_EXECUTED.”
+
+[Watch the live demo on YouTube](https://youtu.be/5fgNg3VpzQI) · [Source code](https://github.com/vigneshsiva11/ledgermind-ai)

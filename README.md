@@ -1,10 +1,30 @@
 # LedgerMind AI
 
-LedgerMind compares supplier invoices with purchase order lines and goods receipts. It accepts both single-SKU records and itemized invoices with multiple deliveries. A verified vendor observation can change the first investigation step. Current records determine matching eligibility. Only an authenticated reviewer can approve an eligible invoice for simulated processing. This prototype has no payment execution or ERP integration. Use synthetic data only.
+**A supplier bills for 60 units. The receipt shows 45. What should finance check first?** LedgerMind compares the invoice, purchase order and goods receipts, then shows how verified history changes the next question. In the demo, two earlier split deliveries suggest checking the outstanding shipment first. A closed shipment on another order rules out that explanation.
+
+[Watch the live demo · 2:04](https://youtu.be/5fgNg3VpzQI) · [Run locally](#judge-quick-start) · [Two-minute script](docs/judge-script.md) · [Technical article](https://www.linkedin.com/pulse/how-hindsight-changed-first-check-invoice-vignesh-s-rg0oc/)
+
+![Six synthetic invoices awaiting review, with INV-1082 selected and payment blocked](docs/screenshots/01-dashboard.png)
+
+## Follow the investigation
+
+1. **Review the input.** Confirm extracted PDF fields or import JSON. Deterministic rules check quantities and prices across single items, multiple lines and multiple deliveries.
+2. **Compare recommendations.** Gemini reads scoped records. Hindsight brings back verified cases. Current evidence determines whether a precedent applies.
+3. **Resolve the shortage.** A reviewer verifies 15 additional units. An exact match still needs separate approval. Only simulated eligibility changes. Execution stays `NOT_EXECUTED`.
+
+| Reviewed PDF import | Gemini read-only investigation |
+| --- | --- |
+| [![Reviewer checks invoice lines before import](docs/screenshots/02-preview.png)](docs/screenshots/02-preview.png) | [![Gemini cites INV-1082, PO-2217 and verified cases](docs/screenshots/05-gemini.png)](docs/screenshots/05-gemini.png) |
+| **Recall changes the first check** | **Reflect cites two cases** |
+| [![Current records compared with Hindsight, both held](docs/screenshots/06-recall.png)](docs/screenshots/06-recall.png) | [![Two verified invoices underpin the recurring insight](docs/screenshots/09-reflect.png)](docs/screenshots/09-reflect.png) |
+| **Exact match awaiting approval** | **Human approval, simulation only** |
+| [![Payment still blocked after the receipt is reconciled](docs/screenshots/11-pending.png)](docs/screenshots/11-pending.png) | [![Eligible for simulated processing with no execution](docs/screenshots/12-approved.png)](docs/screenshots/12-approved.png) |
+
+More evidence from the same run · [Line matching](docs/screenshots/03-matching.png) · [PDF hold](docs/screenshots/04-pdf-hold.png) · [Case provenance](docs/screenshots/07-provenance.png) · [Closed shipment](docs/screenshots/08-override.png) · [Receipt verification](docs/screenshots/10-receipt.png)
+
+**Live rehearsal, December 18, 2026.** Chrome used a disposable SQLite copy with two previously retained synthetic cases. Gemini cited INV-1082 and PO-2217. Fresh Recall and Reflect requests referenced CASE-1041 and CASE-7101. The rehearsal blocked remote writes. The six-invoice dashboard reflects that prepared dataset. A fresh local run starts with five invoices and no verified history. Use synthetic data only. This prototype has no payment execution or ERP integration.
 
 ## Judge quick start
-
-When a supplier bills 60 units and receiving records 45, the reviewer needs to know which record to check first. LedgerMind shows the same invoice with and without verified history. A closed shipment can rule out a historical explanation.
 
 **Architecture.** A browser workspace built with HTML, CSS and JavaScript calls a Node.js 24 HTTP server. Local PDF.js extraction through unpdf or JSON intake feeds deterministic matching. SQLite stores invoices, verified evidence and the decision trail. The optional Gemini adapter uses seven read-only tools. Hindsight Retain stores verified outcomes, Recall returns candidates for local trust checks and Reflect interprets recurring cases. Only reviewer actions can grant simulated eligibility. There is no payment connector.
 
@@ -174,13 +194,15 @@ In **Band Desktop 0.6.3**, we assigned a Codex reviewer task #1, **Verify Invest
 
 ## Content links
 
+The project uses [Hindsight](https://github.com/vectorize-io/hindsight) for memory and the Google Gen AI SDK for optional Gemini investigations. Thanks to Code.in for the challenge. The links below identify published work.
+
 [Project repository](https://github.com/vigneshsiva11/ledgermind-ai) · [Closed-shipment API response](docs/INV-1120-response.json)
 
 | Contributor | Article | LinkedIn | Reddit |
 |---|---|---|---|
 | Project author | [Technical article](https://www.linkedin.com/pulse/how-hindsight-changed-first-check-invoice-vignesh-s-rg0oc/) | [Project post](https://www.linkedin.com/feed/update/urn:li:share:7539365047500898304/) | Pending |
 
-[Watch the narrated team demo on YouTube](https://youtu.be/IBPNmfyI6hU) (3:13, 1080p) · [Read the illustrated walkthrough](docs/ledgermind-article.md)
+[Watch the narrated team demo on YouTube](https://youtu.be/5fgNg3VpzQI) (2:04, 1080p) · [Read the illustrated walkthrough](docs/ledgermind-article.md)
 
 ## Optional AI investigation (Stage 6, local review)
 
