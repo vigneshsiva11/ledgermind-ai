@@ -87,7 +87,7 @@ function reviewPanel(review) {
     +'</section>';
 }
 function status(invoice) {
-  if (invoice.review?.revision) return states[invoice.review.state];
+  if (invoice.review?.revision || invoice.review?.resolution?.items.length) return states[invoice.review.state];
   if (invoice.lineResults) return invoice.flags.length?'Review required':'Matched';
   return invoice.verified?'Outcome verified':invoice.flags[0]?labels[invoice.flags[0].code]:'Matched';}
 function renderQueue() {
@@ -154,6 +154,27 @@ function lineTable(invoice) {
     +'<p class="sub">Quantities are in units. Prior bills include unapproved invoices. Unreceived units do not confirm a shipment.</p>';
 }
 
+function resolutionPanel(i){
+  const r=i.review, data=r?.resolution;
+  if(!session.reviewer || !data)return '';
+  const open=['ON_HOLD','NEEDS_EVIDENCE'].includes(r.state) && i.shipment!=='closed';
+  const options=data.balances.filter(l=>l.effective<l.ordered).map(l=>'<option>'+escape(l.lineId)+'</option>').join('');
+  const memory=data.memory;
+  return '<section class="section resolution"><h3>Evidence Resolution</h3>'
+    +'<p class="sub">Original records above remain unchanged. Verification is a reviewer attestation, not proof of authenticity. Only verified additional receipts count.</p>'
+    +data.balances.map(l=>'<p>Line '+escape(l.lineId)+' · Original received '+(l.original??'unknown')+' · Effective received '+(l.effective??'unknown')+' / '+l.ordered+'</p>').join('')
+    +data.items.map(e=>'<article><strong>'+escape(e.reference)+' · '+e.status+'</strong><p>'+escape(e.lineId)+' · '+e.quantity+' units · '+escape(e.description)+'</p>'
+      +'<small>Submitted by '+escape(e.submittedBy)+' · '+e.submittedAt+'</small>'
+      +(e.checkedBy?'<p>'+escape(e.checkedBy)+' · '+e.checkedAt+' · '+escape(e.reason)+' · '+escape(e.checks)+'</p>':'')
+      +(open && e.status==='SUBMITTED'?'<form class="receipt" data-key="'+e.id+'"><label>Check findings<input name="reason" required maxlength="500"></label>'
+        +'<label><input type="checkbox" name="confirm"> I checked the PO line, quantity and receiving record</label>'
+        +'<button type="submit" value="verify" class="primary">Verify receipt</button><button value="reject" class="secondary">Reject receipt</button></form>':'')+'</article>').join('')
+    +(open && options?'<form class="receipt"><label>PO line<select name="lineId">'+options+'</select></label><label>Additional units<input name="quantity" type="number" min="1" required></label>'
+      +'<label>Receipt reference<input name="reference" placeholder="GRN-9001" required></label><label>Receipt description<input name="description" maxlength="500" required></label><button class="primary" value="submit">Submit evidence</button></form>'
+      :'<p class="sub">New receipts require an open shortage and a shipment that is not closed.</p>')
+    +(memory?'<p>Resolution memory · '+escape(memory.document)+' · '+memory.sync+'</p>'+(memory.sync!=='synced' && currentMode==='hindsight'?'<form class="receipt"><button class="secondary" value="sync">Retry resolution sync</button></form>':''):'')
+    +'</section>';
+}
 function renderDetail() {
   const i=invoices.find(row=>row.id===activeId);
   if (!i) return;
@@ -163,7 +184,7 @@ function renderDetail() {
     +'<section class="section"><div class="section-head"><h3>Three-way match</h3><span class="sub">'+escape(names[i.shipment])+'</span></div>'
     +(i.lineResults ? lineTable(i) : '<div class="table-wrap"><table><thead><tr><th>Document</th><th>Reference</th><th>Quantity</th><th>Unit price</th></tr></thead><tbody>'
     +cells('Purchase order',i.po,i.ordered,unitPrice(i.agreedPaise))+cells('Goods receipt',i.po ? 'GRN-'+i.po.slice(3) : 'Missing',i.received,'—')+cells('Supplier invoice',i.id,i.billed,unitPrice(i.billedPaise))
-    +'</tbody></table></div>')+'</section>'+reviewPanel(i.review)+'<section class="section"><div class="section-head"><h3>Memory impact</h3><button class="primary" id="investigate" '+(locked()?'disabled':'')+'>Run investigation</button></div>'
+    +'</tbody></table></div>')+'</section>'+reviewPanel(i.review)+resolutionPanel(i)+'<section class="section"><div class="section-head"><h3>Memory impact</h3><button class="primary" id="investigate" '+(locked()?'disabled':'')+'>Run investigation</button></div>'
     +(result ? '<div class="compare">'+card('Current records only',result.baseline)+card(result.mode==='hindsight'?'With Hindsight':result.mode==='local'?'With local demo memory':'Memory unavailable',result.enhanced,'memory',result.records)+'</div>'
       +(result.baseline.hold && result.enhanced.hold ? '<p class="notice"><strong>'+(result.baseline.action!==result.enhanced.action?'First check changed':'Same first check')+' · Payment hold unchanged</strong></p>':'')
       +(result.override?'<p class="notice">Historical partial deliveries were recalled. The current closed shipment took precedence.</p>':'')
@@ -172,7 +193,7 @@ function renderDetail() {
     +'</section>'+(result ? evidenceView(result,outcome,events) : '')
     +'<section class="section"><div class="section-head"><h3>Verify outcome</h3></div>'
     +(locked()?'<p class="sub">Sign in to verify outcomes.</p>':i.verified?'<p class="sub">Verified outcome recorded.'+(outcome?' Case '+escape(outcome.caseId)+' · '+escape(outcome.reference)+' · Memory '+escape(outcome.sync)+'.':'')+'</p>'+(currentMode==='hindsight'?'<button class="secondary" id="retry">Check or retry memory sync</button>':'')
-      :i.lineResults && i.flags.length?'<p class="notice">Manual review required. Resolve flagged lines before recording an invoice-wide outcome.</p>'
+      :i.review?.resolution?.items.length?'<p>Resolution memory follows authorized approval.</p>':i.lineResults && i.flags.length?'<p class="notice">Manual review required. Resolve flagged lines before recording an invoice-wide outcome.</p>'
       :i.flags.some(f=>f.code==='PARTIAL_INVOICE')?'<p class="notice">Manual review required. Check prior invoices and billing terms before recording an outcome.</p>'
       :i.flags.length?'<form id="verify"><label>Verified cause<select name="outcome" required>'
         +(i.shipment==='confirmed'&&i.flags.some(f=>f.code==='QUANTITY_MISMATCH')?'<option value="partial_delivery">Partial delivery confirmed</option>':'')
@@ -218,6 +239,26 @@ detail.addEventListener('keydown',event=>{
   if (event.key==='Enter' && event.target.name==='reason') event.preventDefault();
 });
 detail.addEventListener('submit',async event=>{
+  if(event.target.className==='receipt'){
+    event.preventDefault();
+    if(deciding || !event.submitter)return;
+    const form=event.target, action=event.submitter.value;
+    const row=invoices.find(i=>i.id===activeId);
+    const body={action,version:row.review.version,...Object.fromEntries(new FormData(form))};
+    if(action==='submit')body.quantity=Number(body.quantity);
+    if(form.dataset.key){body.id=form.dataset.key;body.confirm=body.confirm==='on';}
+    deciding=true;
+    form.querySelectorAll('button').forEach(b=>b.disabled=true);
+    try{
+      const path='/api/invoices/'+row.id+(action==='sync'?'/sync-resolution':'/evidence');
+      row.review=(await post(path,body)).review;
+      comparisons.delete(row.id);
+      message('Receipt review updated. No money transferred.');
+      await refreshTrace(row.id);
+    }catch(error){message(error.message,true);form.querySelectorAll('button').forEach(b=>b.disabled=false);return;}
+    finally{deciding=false;}
+    renderQueue();renderDetail();return;
+  }
   if (event.target.id==='decision') {
     event.preventDefault();
     if (deciding || !event.submitter) return;

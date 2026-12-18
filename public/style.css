@@ -35,3 +35,8 @@
 .review .sub,.review form,.review h4{margin:8px 0}
 .review ol{margin:0;padding-left:20px;font-size:13px;overflow-wrap:anywhere}
 .review button[value=reject]{color:#99361b}
+.resolution article {border-top:1px solid #ccd6de;padding:14px 0;overflow-wrap:anywhere}
+.receipt {display:flex;flex-wrap:wrap;align-items:end;gap:12px;margin:14px 0}
+.receipt label {display:grid;gap:6px;font-size:13px}
+.receipt input,.receipt select {padding:8px;border:1px solid #9eafbb;border-radius:6px;max-width:100%}
+.receipt input[type=checkbox] {width:auto;justify-self:start}

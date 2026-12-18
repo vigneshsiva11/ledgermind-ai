@@ -2,6 +2,7 @@ import {createServer} from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
 import {readFile} from 'node:fs/promises';
 import {reviewers,RequestError} from './reviewer.mjs';
+import {receipts} from './evidence.mjs';
 import {reviewStore} from './reviews.mjs';
 import {fixtures, matchAmounts, invalidMatchFields, validate, investigate, validateOutcome, outcomes, quantityChecks, assessMemory} from './ledger.mjs';
 import {lineInput, matchLines, LineError} from './lines.mjs';
@@ -27,7 +28,8 @@ db.exec(`
   );
 `);
 const audit = (id, event, detail) => db.prepare('INSERT INTO audit(invoiceId,event,detail,happenedAt) VALUES (?,?,?,?)').run(id,event,JSON.stringify(detail),new Date().toISOString());
-const cases = vendorId => db.prepare('SELECT * FROM cases WHERE vendorId=? ORDER BY verifiedAt DESC').all(vendorId);
+const evidence=receipts(db,audit);
+const cases = vendorId => db.prepare('SELECT * FROM cases WHERE vendorId=? ORDER BY verifiedAt DESC').all(vendorId).concat(evidence.candidates(vendorId));
 const invoices = new Map(fixtures.map(invoice => [invoice.id, invoice]));
 // Reconstruct each import as of its original intake, including after a restart.
 const byOrder = new Map();
@@ -67,7 +69,7 @@ const reviews=reviewStore(db,id=>{
   if (!invoice || invoice.id!==id || JSON.stringify(invoice)!==JSON.stringify(invoices.get(id)))
     throw new RequestError(409,'Invoice data changed. Refresh the server and recheck the records.');
   return invoice;
-});
+},evidence);
 const synchronizing = new Set();
 function send(res, status, payload) {
   res.writeHead(status, {'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});
@@ -148,7 +150,12 @@ const server = createServer(async (req,res) => {
       const data = Object.fromEntries(keys.map(key=>[key,input[key]]));
       if (structured) Object.assign(data,lineInput(input));
       const invoice = prepare(data);
-      db.prepare('INSERT INTO imported_invoices VALUES (?,?)').run(invoice.id,JSON.stringify(data));
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        evidence.guardImport(data);
+        db.prepare('INSERT INTO imported_invoices VALUES (?,?)').run(invoice.id,JSON.stringify(data));
+        db.exec('COMMIT');
+      } catch(error){db.exec('ROLLBACK');throw error;}
       register(data,invoice);
       audit(invoice.id,'intake.imported',{flags:validate(invoice).map(f=>f.code)});
       return send(res,201,{invoice:{...invoice,flags:validate(invoice),verified:false,review:reviews.inspect(invoice,signedIn)}});
@@ -161,28 +168,42 @@ const server = createServer(async (req,res) => {
       });
       return send(res,200,{invoices:rows,session:auth.info(req),mode:hindsight.configured?'hindsight':'local'});
     }
-    const route = path.match(/^\/api\/invoices\/(INV-\d+)\/(investigate|verify|audit|retry|review)$/);
-    const invoice = route && invoices.get(route[1]);
+    const route = path.match(/^\/api\/invoices\/(INV-\d+)\/(investigate|verify|audit|retry|review|evidence|sync-resolution)$/);
+    let invoice = route && invoices.get(route[1]);
     if (!invoice) return send(res,404,{error:'Route not found.'});
+    if(req.method==='POST' && ['evidence','sync-resolution'].includes(route[2])){
+      const body=await bodyOf(req);
+      const user=auth.authorize(req);
+      if(route[2]==='evidence') return send(res,200,{review:reviews.receive(invoice.id,user,body)});
+      await evidence.sync(invoice.id);
+      return send(res,200,{review:reviews.inspect(invoice,true)});
+    }
     if (route[2]==='review') {
       if (req.method==='GET') return send(res,200,{review:reviews.inspect(invoice,signedIn)});
       if (req.method!=='POST') return send(res,405,{error:'Method not allowed.'});
       const body=await bodyOf(req);
       const reviewer=auth.authorize(req);
-      return send(res,200,{review:reviews.decide(invoice.id,reviewer,body)});
+      const review=reviews.decide(invoice.id,reviewer,body);
+      if(review.resolution.memory){
+        await evidence.sync(invoice.id);
+        return send(res,200,{review:reviews.inspect(invoice,true)});
+      }
+      return send(res,200,{review});
     }
     if (req.method === 'GET' && route[2] === 'audit') {
-      return send(res,200,{events:db.prepare('SELECT event,detail,happenedAt FROM audit WHERE invoiceId=? AND (? OR event<>\'review.decision\') ORDER BY id DESC LIMIT 20').all(invoice.id,Number(signedIn))});
+      return send(res,200,{events:db.prepare('SELECT event,detail,happenedAt FROM audit WHERE invoiceId=? AND (? OR (event<>\'review.decision\' AND event NOT LIKE \'receipt.%\')) ORDER BY id DESC LIMIT 20').all(invoice.id,Number(signedIn))});
     }
     if (req.method !== 'POST') return send(res,405,{error:'Method not allowed.'});
     if (route[2] === 'investigate') {
+      const original=invoice;
+      invoice=evidence.effective(original);
       const baseline = investigate(invoice);
       const memory = await readMemory(invoice);
       const {observations,eligible,override} = assessMemory(invoice,memory.records);
       const enhanced = investigate(invoice,eligible);
       const checks = quantityChecks(invoice,enhanced.used);
       audit(invoice.id,'investigation.complete',{mode:memory.mode, baseline:baseline.cause, enhanced:enhanced.cause, baselineAction:baseline.action, action:enhanced.action, hold:enhanced.hold, override, used:enhanced.used, firstCheck:checks[0]?.check});
-      return send(res,200,{review:reviews.inspect(invoice,Boolean(auth.info(req).reviewer)),lineResults:invoice.lineResults,matchStatus:invoice.matchStatus,baseline,enhanced,mode:memory.mode,records:eligible.filter(c=>enhanced.used.includes(c.caseId)),override,observations,checks});
+      return send(res,200,{review:reviews.inspect(original,Boolean(auth.info(req).reviewer)),lineResults:invoice.lineResults,matchStatus:invoice.matchStatus,baseline,enhanced,mode:memory.mode,records:eligible.filter(c=>enhanced.used.includes(c.caseId)),override,observations,checks});
     }
     if (route[2] === 'retry') {
       const record = db.prepare('SELECT * FROM cases WHERE invoiceId=?').get(invoice.id);
@@ -194,7 +215,9 @@ const server = createServer(async (req,res) => {
     const body = await bodyOf(req);
     if (auth.enabled) auth.authorize(req);
     if (!body || typeof body !== 'object') return send(res,400,{error:'Expected an outcome and evidence reference.'});
+    if(evidence.records(invoice.id).length) throw new RequestError(409,"Receipt investigations use approval-based memory.");
     validateOutcome(invoice, body.outcome, body.reference);
+    if(evidence.reservedReference(body.reference)) throw new RequestError(409,'Reference reserved for receipt review.');
     if (db.prepare('SELECT 1 FROM cases WHERE invoiceId=?').get(invoice.id)) return send(res,409,{error:'An outcome has already been verified for this case.'});
     const caseId = 'CASE-' + invoice.id.slice(4);
     const now = new Date();

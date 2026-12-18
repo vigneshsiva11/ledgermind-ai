@@ -10,7 +10,7 @@ const transitions = {
   APPROVED:{},REJECTED:{}
 };
 
-export function reviewStore(db, reloadInvoice) {
+export function reviewStore(db, reloadInvoice, receipts) {
   // The immutable decision log is also the source of current state.
   db.exec(`
     PRAGMA busy_timeout=3000;
@@ -40,19 +40,22 @@ export function reviewStore(db, reloadInvoice) {
   function inspect(invoice,showHistory=false) {
     const history=records.all(invoice.id);
     const last=history.at(-1);
-    const flags=validate(invoice);
-    const exact=!flags.length && !investigate(invoice).hold;
-    const snapshot=digest([invoice,flags,evidence.get(invoice.id)]);
+    const items=receipts.records(invoice.id);
+    const current=receipts.effective(invoice,items);
+    const flags=validate(current);
+    const exact=!flags.length && !investigate(current).hold;
+    const snapshot=digest([invoice,flags,evidence.get(invoice.id),...items]);
     const revision=last?.revision ?? 0;
     const version=digest([snapshot,revision]);
-    const state=last?.newState ?? (exact?'PENDING_REVIEW':'ON_HOLD');
+    const resolved=exact && items.some(e=>e.status==="VERIFIED" && e.reviewRevision===revision) && last?.newState==="NEEDS_EVIDENCE";
+    const state=resolved?"PENDING_REVIEW":last?.newState ?? (exact?'PENDING_REVIEW':'ON_HOLD');
     const eligible=state==='APPROVED' && exact && last.snapshot===snapshot;
     const actions=Object.keys(transitions[state]).filter(a=>a!=='approve' || exact);
     const reason=state==='REJECTED'?'Rejected. This decision is final.':
       state==='NEEDS_EVIDENCE'?'Evidence requested. Approval is blocked pending resolution.':
       state==='APPROVED'?(eligible?'Approval recorded. Simulation only.':'Records changed since approval. Payment is blocked.'):
       !exact?'Resolve all matching discrepancies before approval.':'An authorized reviewer must approve this match.';
-    return {state,version,revision,snapshot,actions,reason,match:exact?'EXACT_MATCH':'REVIEW_REQUIRED',
+    return {...(showHistory?{resolution:receipts.summary(invoice,items)}:{}),state,version,revision,snapshot,actions,reason,match:exact?'EXACT_MATCH':'REVIEW_REQUIRED',
       paymentHold:!eligible,simulatedEligible:eligible,execution:'NOT_EXECUTED',
       ...(showHistory?{history}:{})};
   }
@@ -86,6 +89,7 @@ export function reviewStore(db, reloadInvoice) {
       const timestamp=new Date().toISOString();
       const revision=current.revision+1;
       insert.run(id,revision,reviewer,action,current.state,next,reason.trim(),timestamp,version,current.snapshot);
+      if(action==="approve") receipts.enqueue(invoice,timestamp);
       const result=inspect(invoice,true);
       event.run(id,JSON.stringify({...result.history.at(-1),match:current.match}),timestamp);
       db.exec('COMMIT');
@@ -95,5 +99,17 @@ export function reviewStore(db, reloadInvoice) {
       throw error;
     }
   }
-  return {inspect,decide};
+  function receive(id,user,body){
+    db.exec('BEGIN IMMEDIATE');
+    try{
+      const invoice=reloadInvoice(id);
+      receipts.append(invoice,body,user,inspect(invoice));
+      const result=inspect(invoice,true);
+      db.prepare('INSERT INTO audit(invoiceId,event,detail,happenedAt) VALUES (?,?,?,?)')
+        .run(id,'receipt.reconciled',JSON.stringify({state:result.state,snapshot:result.snapshot}),new Date().toISOString());
+      db.exec('COMMIT');
+      return result;
+    }catch(error){db.exec('ROLLBACK');throw error;}
+  }
+  return {inspect,decide,receive};
 }

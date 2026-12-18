@@ -317,3 +317,146 @@ test('new verification evidence invalidates outstanding decision forms',async()=
   assert.equal(current.revision,0);
   blocked(current);
 });
+
+const evidencePath=id=>'/api/invoices/'+id+'/evidence';
+const receipt=(reference='GRN-NEW8900',quantity=15,lineId='LAP-14')=>({action:'submit',description:'Receiving log checked',reference,quantity,lineId});
+const verifyReceipt=id=>({action:'verify',id,confirm:true,reason:'Compared receiving log to PO'});
+async function receive(id,body,client=api,identity=session){
+  const {version}=await review(id,client,identity);
+  return client.request(evidencePath(id),{version,...body},identity);
+}
+const shortage=n=>({...fixtures[1],id:'INV-'+n,po:'PO-'+n});
+test('receipt permissions, CSRF, unknown invoice, forged fields and invalid input',async()=>{
+  const id='INV-8900';
+  await add(shortage(8900));
+  assert.equal((await api.request(evidencePath(id),receipt())).status,401);
+  assert.equal((await api.request(evidencePath(id),receipt(),{cookie:session.cookie})).status,403);
+  assert.equal((await api.request(evidencePath('INV-999999'),receipt(),session)).status,404);
+  for(const change of [{quantity:-1},{quantity:0},{quantity:1.5},{lineId:'wrong'},{submittedBy:'fake'},{status:'VERIFIED'},{reference:'../x'}])
+    assert.equal((await receive(id,{...receipt(),...change})).status,400);
+  assert.equal((await receive(id,receipt('SHIP-X',16))).status,409);
+});
+test('receipt submission and rejection preserve quantities, invalidate forms and prevent duplicates',async()=>{
+  const id='INV-8901',original=await add(shortage(8901));
+  const r=(await receive(id,receipt())).data.review;
+  blocked(r);
+  assert.equal(r.resolution.balances[0].effective,45);
+  assert.equal((await act(id,'reject','old',original.version)).status,409);
+  assert.equal((await receive(id,receipt())).status,409);
+  const evidence=r.resolution.items[0];
+  assert.equal(evidence.submittedBy,reviewer);
+  assert.equal((await receive(id,{...verifyReceipt(evidence.id),confirm:false})).status,400);
+  const rejected=(await receive(id,{...verifyReceipt(evidence.id),action:'reject'})).data.review;
+  assert.equal(rejected.resolution.items[0].status,'REJECTED');
+  assert.equal(rejected.resolution.balances[0].effective,45);
+  blocked(rejected);
+  await act(id,'reject','invalid');
+  assert.equal((await receive(id,receipt('SHIP-R'))).status,409);
+});
+test('receipt aggregation, race, reconciliation, approval, terminal lock and memory provenance',async()=>{
+  const id='INV-8902';
+  await add(shortage(8902));
+  await act(id,'request_evidence','Outstanding delivery');
+  for(const n of [5,10]){
+    const r=(await receive(id,receipt('GRN-R'+n,n))).data.review;
+    const body={...verifyReceipt(r.resolution.items.at(-1).id),version:r.version};
+    const results=await Promise.all([1,2].map(()=>api.request(evidencePath(id),body,session)));
+    assert.deepEqual(results.map(x=>x.status).sort(),[200,409]);
+    const current=await review(id);
+    blocked(current);
+    assert.equal(current.state,n===5?'NEEDS_EVIDENCE':'PENDING_REVIEW');
+    assert.equal(current.resolution.memory,undefined);
+  }
+  const result=(await api.request('/api/invoices/'+id+'/investigate',{},session)).data;
+  assert.equal(result.enhanced.hold,false);
+  assert.equal(result.review.paymentHold,true);
+  const approved=(await act(id,'approve')).data.review;
+  assert.equal(approved.execution,'NOT_EXECUTED');
+  assert.equal(approved.resolution.memory.sync,'local');
+  assert.equal((await receive(id,receipt('SHIP-A'))).status,409);
+  const recalled=(await api.request('/api/invoices/INV-1082/investigate',{},session)).data;
+  assert.ok(recalled.enhanced.used.includes(approved.resolution.memory.document));
+  assert.equal(recalled.review.resolution.balances[0].effective,45);
+  blocked(recalled.review);
+});
+test('receipt on repeated SKU stays on its PO line, original GRN and residual price conflict protected',async()=>{
+  const id='INV-8903',input={...shortage(8903),poLines:[],lines:[],receipts:[]};
+  for(const lineId of ['10','20']){
+    const key={lineId,sku:'same'};
+    input.poLines.push({...key,ordered:10,agreedPaise:55});
+    input.lines.push({...key,billed:10,billedPaise:lineId==='10'?56:55});
+    input.receipts.push({...key,receiptId:'GRN-OLD',received:6});
+  }
+  await add(input);
+  assert.equal((await receive(id,receipt('GRN-OLD',4,'10'))).status,409);
+  const r=(await receive(id,receipt('GRN-NEW',4,'10'))).data.review;
+  const current=(await receive(id,verifyReceipt(r.resolution.items[0].id))).data.review;
+  assert.deepEqual(current.resolution.balances.map(l=>l.effective),[10,6]);
+  const data=(await api.request('/api/invoices/'+id+'/investigate',{},session)).data;
+  assert.ok(data.lineResults[0].codes.includes('PRICE_MISMATCH'));
+  blocked(current);
+  assert.equal((await act(id,'approve')).status,409);
+});
+test('receipt restart, immutable audit and failed sync with idempotent retry',async()=>{
+  const {createServer}=await import('node:http');
+  const calls=[];
+  const server=createServer(async(req,res)=>{
+    let data='';for await(const chunk of req)data+=chunk;
+    calls.push(JSON.parse(data).items[0]);
+    res.writeHead(calls.length===1?503:200);res.end('{}');
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  const dir=await mkdtemp(join(tmpdir(),'receipt-'));
+  const env={LEDGER_DB:join(dir,'test.sqlite'),HINDSIGHT_API_KEY:randomBytes(12).toString('hex'),HINDSIGHT_BANK_ID:'test',HINDSIGHT_BASE_URL:'http://127.0.0.1:'+server.address().port};
+  let client=await start(env);
+  try{
+    const id='INV-1082',s=await client.login();
+    const r=(await receive(id,receipt('SHIP-TEST'),client,s)).data.review;
+    const current=(await receive(id,verifyReceipt(r.resolution.items[0].id),client,s)).data.review;
+    assert.equal(calls.length,0);
+    await client.stop();
+    client=await start(env);
+    const auth=await client.login();
+    assert.deepEqual(await review(id,client,auth),current);
+    const approved=(await client.request(endpoint(id),{action:'approve',version:current.version},auth)).data.review;
+    assert.equal(approved.resolution.memory.sync,'pending');
+    assert.equal(approved.state,'APPROVED');
+    for(let i=0;i<2;i++)await client.request('/api/invoices/'+id+'/sync-resolution',{},auth);
+    assert.equal(calls.length,2);
+    assert.deepEqual(calls[0],calls[1]);
+    assert.match(calls[0].content,/SHIP-TEST/);
+    assert.equal((await review(id,client,auth)).resolution.memory.sync,'synced');
+    const db=new DatabaseSync(env.LEDGER_DB);
+    assert.throws(()=>db.exec("DELETE FROM receipt_events"),/Immutable/);
+    assert.throws(()=>db.exec("UPDATE audit SET detail='' WHERE event LIKE 'receipt.%'"),/Immutable/);
+    db.close();
+  }finally{await client.stop();server.close();await rm(dir,{recursive:true,force:true});}
+});
+test('receipt verification cannot satisfy a later evidence request',async()=>{
+  const id='INV-8904';
+  await add(shortage(8904));
+  const r=(await receive(id,receipt('SHIP-LATE'))).data.review;
+  await receive(id,verifyReceipt(r.resolution.items[0].id));
+  const next=(await act(id,'request_evidence','Need independent proof')).data.review;
+  assert.equal(next.state,'NEEDS_EVIDENCE');
+  assert.equal((await act(id,'approve')).status,409);
+});
+test('receipt verification authorization, immutable intake and separate approval',async()=>{
+  const id='INV-8905', input=shortage(8905);
+  await add(input);
+  const pending=(await receive(id,receipt('GRN-EXTRA'))).data.review;
+  const body={...verifyReceipt(pending.resolution.items[0].id),version:pending.version};
+  assert.equal((await api.request(evidencePath(id),body)).status,401);
+  assert.equal((await review(id)).resolution.balances[0].effective,45);
+  const checked=(await receive(id,body)).data.review;
+  assert.equal(checked.state,'PENDING_REVIEW');
+  blocked(checked);
+  assert.equal(checked.resolution.balances[0].effective,60);
+  const original=(await api.request('/api/invoices',undefined,session)).data.invoices.find(i=>i.id===id);
+  assert.equal(original.received,input.received);
+  assert.equal(original.review.resolution.balances[0].original,45);
+  assert.equal((await act(id,'approve',undefined,pending.version)).status,409);
+  const approved=(await act(id,'approve')).data.review;
+  assert.equal(approved.simulatedEligible,true);
+  assert.equal(approved.execution,'NOT_EXECUTED');
+});

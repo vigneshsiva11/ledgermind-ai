@@ -20,16 +20,26 @@ Read-Host -MaskInput 'Set local passphrase' | node .\judge.mjs
 4. Request evidence for INV-1082 with a reason. Run the investigation, verify INV-1041 using SHIP-2180, then investigate INV-1082 and INV-1120. Confirm that neither history nor outcome verification can clear the workflow hold. Import the multi-line sample and check INV-2201.
 5. Sign out. Stop with Ctrl+C and close the dedicated PowerShell window. Restarting with the same database keeps decisions. The trusted operator provisions the identity at each start. There is no browser registration. Use the same ID when resuming the review.
 
+### Reconcile a receipt
+
+Use a fresh judge database for this walkthrough. Select INV-1082, request evidence with a reason, then open Evidence Resolution. Select LAP-14, enter 15 additional units, GRN-9001 and a synthetic receiving description. Submit and confirm the original 45 units remain unchanged. Enter the receiving checks performed, check the attestation box and verify. Alternatively reject the receipt with a reason to leave quantities unchanged.
+
+The effective balance is now 60 of 60. Run the investigation and reload. Payment stays blocked until a separate approval. Approval creates a local resolution memory in judge mode. With configured Hindsight the server queues the same stable document ID for retries. A failure leaves a pending sync. Retry after the 60-second lease if a sync was interrupted. No settlement is executed.
+
+Authenticated GET /api/invoices/:id/review includes resolution items and balances. POST /api/invoices/:id/evidence with the review version and action submit (lineId, quantity, reference, description), verify (id, confirm true, reason) or reject (id, reason). POST /api/invoices/:id/sync-resolution retries eligible memory. All writes require reviewer authentication, JSON, same origin and CSRF.
+
+Use only synthetic uppercase GRN- or SHIP- references. A reviewer attestation cannot establish authenticity. Closed shipments, shared POs, ambiguous balances and over-receipts require separate investigation. Active or verified receipt investigations reserve their PO against subsequent imports to prevent double counting. Rejected references remain reserved for audit. The original document table remains the intake snapshot.
+
 ### Review rules and security boundary
 
 | State | Permitted reviewer actions |
 |---|---|
 | PENDING_REVIEW (exact match) | Approve, reject, request evidence |
 | ON_HOLD (any unresolved discrepancy) | Reject, request evidence |
-| NEEDS_EVIDENCE | Reject only |
+| NEEDS_EVIDENCE | Reject or reconcile an outstanding receipt before fresh review |
 | APPROVED or REJECTED | None |
 
-Reject and request evidence require a one-line reason of 1–500 characters. No override or evidence-resolution workflow exists. Verification records a historical outcome only. An exact match by itself never authorizes payment. The comparison cards describe deterministic matching. Use the separate review.paymentHold, review.simulatedEligible and review.execution fields for workflow status. Execution always remains NOT_EXECUTED.
+Reject and request evidence require a one-line reason of 1–500 characters. There is no manual override. The original verify action records a historical observation only. An exact match by itself never authorizes payment. The comparison cards describe deterministic matching. Use the separate review.paymentHold, review.simulatedEligible and review.execution fields for workflow status. Execution always remains NOT_EXECUTED.
 
 - GET /api/session reports reviewer configuration and the current session. POST /api/login requires JSON with id and password and the exact browser Origin. POST /api/logout revokes the session. Six login attempts per minute are permitted across this local instance. Sessions expire after 30 minutes or server restart. Sign in again after expiration.
 - The launcher derives a random-salt scrypt verifier and sets LEDGER_REVIEWER_HASH in the process environment. The server expects a 16-byte salt and a 32-byte derived key, both lowercase hex separated by a colon (N=32768, r=8, p=3). It trusts only the configured ID and verifier. With neither setting, decisions and login are disabled. Incomplete configuration fails startup.
