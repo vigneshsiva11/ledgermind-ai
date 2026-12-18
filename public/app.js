@@ -81,7 +81,7 @@ function reviewPanel(review) {
     : locked()?'<p class="sub">Sign in to investigate, review decisions and take action.</p>':'';
   const history=review.history?.map(d=>'<li>'+escape(d.happenedAt)+' · '+escape(d.reviewer)+' · '+actions[d.action]
     +' · '+states[d.previousState]+' → '+states[d.newState]+(d.reason?' · '+escape(d.reason):'')+'</li>').join('');
-  return '<section class="section review" aria-label="Human review"><div class="section-head"><h3>Human review</h3>'
+  return '<section id="review" class="section review" aria-label="Human review"><div class="section-head"><h3>Human review</h3>'
     +'<span class="tag '+(review.paymentHold?'warning':'')+'">'+states[review.state]+'</span></div>'
     +'<p><strong>'+(review.match==='EXACT_MATCH'?'Exact match':'Matching exceptions')+'</strong> · '
     +(review.simulatedEligible?'Eligible for simulated processing':'Payment blocked')+' · No money transferred</p>'
@@ -104,9 +104,19 @@ function renderQueue(){
     +'<small>'+(i.review?.match==='EXACT_MATCH'?'Exact match':'Mismatch')+' · '+(i.review?.paymentHold?'Payment held':'Eligible')+'</small>'
     +'<span class="tag '+(i.review?.paymentHold?'warning':'')+'">'+escape(states[i.review?.state]||status(i))+'</span></button>').join('')||'<p class="sub">No invoices found. Clear the filters or import a record.</p>';
   const count=state=>invoices.filter(i=>i.review?.state===state).length;
-  document.querySelector('#summary').innerHTML=[['Total invoices',invoices.length],['Pending review',count('PENDING_REVIEW')],
-    ['On hold',count('ON_HOLD')+count('NEEDS_EVIDENCE')],['Approved',count('APPROVED')]]
+  const attention=count('PENDING_REVIEW')+count('ON_HOLD')+count('NEEDS_EVIDENCE');
+  document.querySelector('#summary').innerHTML=[['Total invoices',invoices.length],['Needs attention',attention],
+    ['Payment held',invoices.filter(i=>i.review?.paymentHold).length],['Approved',count('APPROVED')]]
     .map(([label,n])=>'<div class="metric">'+label+'<strong>'+n+'</strong></div>').join('');
+  // Original flags remain available after a reviewer reconciles a receipt.
+  const categories=new Map();
+  for(const invoice of invoices){
+    for(const code of new Set(invoice.flags.map(f=>f.code))){
+      categories.set(code,(categories.get(code)||0)+1);
+    }
+  }
+  document.querySelector('#categories').textContent='At intake · '+([...categories]
+    .map(([code,n])=>(lineLabels[code]||labels[code]||code)+' ('+n+')').join(' · ')||'No discrepancies');
 }
 function overview(i){
   const r=i.review;
@@ -121,7 +131,7 @@ function overview(i){
   const gap=i.billed-(r.resolution?.balances[0]?.effective??i.received);
   const issue=exact?'Quantities and prices match.':i.lineResults?'Check the flagged lines individually.':gap>0?gap+' units have not been confirmed as received.':status({...i,review:null,verified:false})+'.';
   const next=locked()?'Sign in for review.':!r.actions.length?r.reason:exact && r.actions.includes('approve')?'Review the match before approving.':i.shipment==='closed'?'Check corrected records with the vendor.':r.state==='NEEDS_EVIDENCE'?'Check the receipt evidence below.':comparisons.get(i.id)?.enhanced.action||'Run the investigation to choose the first check.';
-  return '<div class="facts"><span>Match <b>'+(exact?'Exact':'Exception')+'</b></span><span>Review <b>'+states[r.state]+'</b></span><span>Simulation <b>'+(r.simulatedEligible?'Eligible':'Blocked')+'</b></span><span>Execution <b>'+r.execution+'</b></span></div>'
+  return '<div class="facts"><span>Matching <b>'+(exact?'Exact match':'Review required')+'</b></span><span>Review decision <b>'+states[r.state]+'</b></span><span>Payment eligibility <b>'+(r.simulatedEligible?'Eligible (simulation)':'Blocked')+'</b></span><span>Execution <b>'+r.execution+'</b></span></div>'
     +'<p class="brief '+(exact?'ok':'')+'"><strong>'+escape(issue)+'</strong> '+escape(next)+'</p><div class="table-wrap"><table class="balances"><thead><tr><th>Line</th><th>Ordered</th><th>Original</th><th>Verified +</th><th>Effective</th><th>Invoiced</th></tr></thead><tbody>'+units+'</tbody></table></div>';
 }
 const shortId=id=>escape(id?.startsWith('RES-')?id.slice(0,12)+'…':id);
@@ -177,7 +187,9 @@ function lineTable(invoice) {
     const difference=BigInt(l.amountDeltaPaise ?? 0);
     const priceNote=difference ? ' · Amount difference '+money.format(difference+'e-2') : '';
     const repeat=l.repeatedReceiptIds.length && l.received!==null ? ' · Repeated receipt IDs counted once: '+escape(l.repeatedReceiptIds.join(', ')):'';
-    return '<tr><th scope="row">'+escape(l.sku)+' · '+escape(l.lineId)+'</th>'
+    const reviewed=invoice.pdf?.items.find(item=>item.lineId===l.lineId);
+    return '<tr><th scope="row">'+escape(l.sku)+' · '+escape(l.lineId)
+      +(reviewed?'<br><small>'+escape(reviewed.description)+'</small>':'')+'</th>'
       +[l.ordered,l.received,l.previouslyInvoiced,l.billed,l.cumulativeBilled,l.remainingUninvoiced,l.outstandingDelivery]
         .map(n=>'<td>'+escape(n ?? '—')+'</td>').join('')+'</tr>'
       +'<tr><td colspan="8" class="line-note"><span class="tag '+(l.codes.length?'warning':'')+'">'+escape(lineLabels[l.classification])+'</span> '
@@ -212,7 +224,7 @@ function resolutionPanel(i){
 }
 let aiProvider, aiAvailable=false, aiBusy=false;
 function insightPanel(i){
-  return '<details id="insights" class="section"><summary>Insights · '+escape(i.vendor)+'</summary>'
+  return '<details id="insights" class="section"><summary>Recurring insights · '+escape(i.vendor)+'</summary>'
     +'<p class="sub">Historical insight — advisory only. Synthetic demo · Last 90 days</p>'
     +'<p>Current records determine matching. Verified history supplies the counts. Reflect interprets the cited cases only.</p>'
     +'<button class="secondary" id="reflect" '+(session.reviewer?'':'disabled')+'>Refresh insights</button>'
@@ -239,7 +251,7 @@ async function refreshInsights(button){
   finally{button.disabled=false;}
 }
 function advisory(i){
-  return '<section class="section advisory"><div class="section-head"><h3>AI Investigation · '+escape(i.id)+'</h3><span class="tag">Advisory only · '+(aiProvider==='gemini'?'Gemini':aiProvider==='openai'?'OpenAI':'Unavailable')+'</span></div>'
+  return '<section id="ai" class="section advisory"><div class="section-head"><h3>AI Investigation · '+escape(i.id)+'</h3><span class="tag">Advisory only · '+(aiProvider==='gemini'?'Gemini':aiProvider==='openai'?'OpenAI':'Unavailable')+'</span></div>'
     +'<button id="ask-ai" class="secondary" '+(!aiAvailable||!session.reviewer||aiBusy?'disabled':'')+'>Investigate with AI</button>'
     +'<p class="sub" role="status" id="ai-result">'+(!aiAvailable?'AI unavailable. Check the server provider, key and model. Use Run investigation above.':!session.reviewer?'Sign in for AI assistance.':'Optional · Sends scoped synthetic facts to the configured provider.')+'</p></section>';
 }

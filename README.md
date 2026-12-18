@@ -2,6 +2,33 @@
 
 LedgerMind compares supplier invoices with purchase order lines and goods receipts. It accepts both single-SKU records and itemized invoices with multiple deliveries. A verified vendor observation can change the first investigation step. Current records determine matching eligibility. Only an authenticated reviewer can approve an eligible invoice for simulated processing. This prototype has no payment execution or ERP integration. Use synthetic data only.
 
+## Judge quick start
+
+When a supplier bills 60 units and receiving records 45, the reviewer needs to know which record to check first. LedgerMind shows the same invoice with and without verified history. A closed shipment can rule out a historical explanation.
+
+**Architecture.** A browser workspace built with HTML, CSS and JavaScript calls a Node.js 24 HTTP server. Local PDF.js extraction through unpdf or JSON intake feeds deterministic matching. SQLite stores invoices, verified evidence and the decision trail. The optional Gemini adapter uses seven read-only tools. Hindsight Retain stores verified outcomes, Recall returns candidates for local trust checks and Reflect interprets recurring cases. Only reviewer actions can grant simulated eligibility. There is no payment connector.
+
+**Read the dashboard.** Totals cover all visible records regardless of queue filters. Needs attention includes pending review, on hold and needs evidence. Payment held counts the actual hold flag, including exact matches awaiting approval. These counts overlap. Intake categories count each invoice once per original discrepancy type and remain unchanged after reconciliation. The selected invoice shows its current matching result, review decision, simulated eligibility and execution separately.
+
+Use the Windows setup below. For a disposable run set these variables before piping the passphrase. Stop with Ctrl+C. An in-memory run loses changes on exit.
+
+```powershell
+$env:JUDGE_DB = ':memory:'
+$env:JUDGE_PORT = '3002'
+```
+
+| Mode | Command after the masked prompt and pipe | Requirements |
+|---|---|---|
+| Local | `node .\judge.mjs` | Fresh shell with LEDGER_REVIEWER_ID. No cloud keys required. |
+| Gemini with local memory | `node --env-file=.env .\judge.mjs --gemini` | GEMINI_API_KEY and an accessible GEMINI_MODEL |
+| Gemini and live Hindsight | `node --env-file=.env .\judge.mjs --live` | Gemini settings, explicit JUDGE_DB, original HINDSIGHT_BANK_ID and distinct HINDSIGHT_TEST_BANK_ID and HINDSIGHT_TEST_API_KEY. Keep HINDSIGHT_API_KEY separate. |
+
+Use a trusted isolated test bank only. Live actions can incur charges and save persistent memories. To replay prepared cases, stop the application and use a disposable SQLite backup of the matching database with the same reviewer ID. Never point the launcher at the preserved baseline. A fresh database cannot establish trust from remote records alone. If a provider fails, show the deterministic investigation and identify any unavailable results.
+
+**Stage 9 verification.** Node 24.13.1 ran 201 tests. Chrome exercised reviewed PDF import, grounded investigation, history and the closed-shipment override, two-case insights and separate human approval using synthetic records and mocked cloud responses. Earlier live checks are documented separately below. Execution always remains NOT_EXECUTED. Broader PDF layouts, OCR and production identity management remain future work.
+
+[Two-minute walkthrough](docs/judge-script.md) · [Submission summary](docs/submission-summary.md)
+
 ## Local reviewer walkthrough on Windows
 
 Use a trusted, single-user Windows machine with Chrome, PowerShell 7.1+ and Node.js 24+. Open a **fresh PowerShell window** in the directory containing package.json. Run the following as the trusted local operator. Choose a pseudonymous ID (1–48 letters, digits, underscores or hyphens) and a unique passphrase of at least 14 characters, at most 256 UTF-8 bytes. Keep the passphrase out of files, command arguments, decision reasons and recordings.
@@ -127,7 +154,7 @@ Use the same POST /api/invoices endpoint with the usual id, vendor, vendorId, po
 - `public/` contains the workspace. `test/workflow.test.mjs` exercises rules, HTTP behavior and a simulated Hindsight service. The automated tests run independently of cloud access.
 - OCR, policy promotion, Reflect prevention and fuzzy duplication are outside this build.
 
-## Verification on December 17, 2026
+## Historical verification on December 17, 2026
 
 On Node.js 24.13.1, `npm test` passed **8 of 8** tests with zero failures or skips. Coverage includes the rendered panel, expiry, duplicate intake and manual review for 25 received and 20 billed.
 
@@ -181,7 +208,7 @@ HINDSIGHT_REFLECT_TIMEOUT_MS defaults to 30000 (100–60000). Limits per server 
 
 Use Node 24 and run `npm.cmd ci` after updating. Start the local reviewer walkthrough above with a fresh `JUDGE_DB` (use `:memory:` for a disposable demo). PDF extraction is local and needs no provider key.
 
-1. Sign in, choose **Upload Invoice** and download the generated sample PDF. Select it in the file picker.
+1. Sign in, choose **Upload Invoice PDF** and download the generated sample PDF. Select it in the file picker.
 2. Inspect invoice INV-8201, vendor, date, order, three rows and INR 537500.00. Edit the monitor description to “External display” if needed. Check each amount, then tick the reviewer checkbox and select **Confirm Import**.
 3. Open **View imported invoice**. The original PO-5200 records give 15 monitors received against 20 billed and 30 keyboards received against 25 billed. The lines must remain independent. Run investigation and inspect the hold and audit history.
 4. Importing the same number again is rejected. Review decisions remain separate and no settlement can occur.

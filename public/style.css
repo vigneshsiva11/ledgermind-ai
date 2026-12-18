@@ -121,7 +121,9 @@ nav svg{display:none}main{padding:10px}.compare{grid-template-columns:1fr}
 .pattern h4{margin:8px 0 2px}
 .pattern ul{padding-left:18px}
 #insights small{color:var(--muted)}
-#pdf-open{width:100%;margin-top:12px}
+#pdf-open{width:100%;margin:10px 0 8px}
+#categories{margin:0 0 16px;line-height:1.6}
+.facts>*{min-width:0;overflow-wrap:anywhere}
 #pdf{width:min(940px,95vw);max-height:92vh;border:1px solid var(--line);border-radius:16px;padding:22px;color:var(--ink)}
 #pdf::backdrop{background:#11243b80}
 #pdf a{color:var(--green)}
