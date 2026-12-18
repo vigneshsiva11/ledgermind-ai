@@ -1,10 +1,11 @@
+import {classify,provenanceStore,recalledIds} from './trust.mjs';
 import {createServer} from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
 import {readFile} from 'node:fs/promises';
 import {reviewers,RequestError} from './reviewer.mjs';
 import {receipts} from './evidence.mjs';
 import {reviewStore} from './reviews.mjs';
-import {fixtures, matchAmounts, invalidMatchFields, validate, investigate, validateOutcome, outcomes, quantityChecks, assessMemory} from './ledger.mjs';
+import {fixtures, matchAmounts, invalidMatchFields, validate, investigate, validateOutcome, outcomes, quantityChecks} from './ledger.mjs';
 import {lineInput, matchLines, LineError} from './lines.mjs';
 import * as hindsight from './hindsight.mjs';
 
@@ -70,7 +71,7 @@ const reviews=reviewStore(db,id=>{
     throw new RequestError(409,'Invoice data changed. Refresh the server and recheck the records.');
   return invoice;
 },evidence);
-const synchronizing = new Set();
+const trust=provenanceStore(db,invoices,reviews);
 function send(res, status, payload) {
   res.writeHead(status, {'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});
   res.end(JSON.stringify(payload));
@@ -88,22 +89,25 @@ async function bodyOf(req) {
   return JSON.parse(text);
 }
 async function syncCase(record) {
-  if (!hindsight.configured || record.sync === 'synced' || synchronizing.has(record.caseId)) return;
-  synchronizing.add(record.caseId);
+  if (!hindsight.configured || record.sync === 'synced' || !trust.link(record).decision ||
+      Date.parse(record.expiresAt)<=Date.now() || db.prepare('SELECT 1 FROM resolution_memory WHERE invoice=?').get(record.invoiceId)) return;
+  const claimed=db.prepare(`INSERT INTO memory_leases SELECT caseId,unixepoch()+60 FROM cases WHERE caseId=? AND sync<>'synced'
+    ON CONFLICT(document) DO UPDATE SET untilTime=unixepoch()+60 WHERE untilTime<unixepoch()`).run(record.caseId);
+  if(!claimed.changes)return;
   let status = 'synced';
   try { await hindsight.retain(record); }
   catch { status = 'pending'; }
-  finally { synchronizing.delete(record.caseId); }
   db.prepare('UPDATE cases SET sync=? WHERE caseId=?').run(status, record.caseId);
+  db.prepare('DELETE FROM memory_leases WHERE document=?').run(record.caseId);
   audit(record.invoiceId, 'memory.sync', {caseId:record.caseId,status});
 }
 async function readMemory(invoice) {
-  const candidates = cases(invoice.vendorId).filter(c => c.invoiceId !== invoice.id);
-  if (!hindsight.configured) return {mode:'local', records:candidates};
+  const candidates = ()=>cases(invoice.vendorId).filter(c => c.invoiceId !== invoice.id).map(trust.link);
+  if (!hindsight.configured) return {mode:'local', records:candidates()};
   try {
     const matches = await hindsight.recall(invoice);
-    const references = new Set(matches.flatMap(m => [m.document_id, ...((m.tags || []).filter(t => t.startsWith('case:')).map(t => t.slice(5)))]));
-    return {mode:'hindsight', records:candidates.filter(c => c.sync === 'synced' && references.has(c.caseId))};
+    const references=recalledIds(matches);
+    return {mode:'hindsight', records:candidates(),ids:references};
   } catch { return {mode:'unavailable',records:[]}; }
 }
 const assets = new Map([['/',['index.html','text/html']],['/app.js',['app.js','text/javascript']],['/style.css',['style.css','text/css']],['/sample-lines.json',['sample-lines.json','application/json']],['/sample-invoice.json',['sample-invoice.json','application/json']]]);
@@ -161,10 +165,11 @@ const server = createServer(async (req,res) => {
       return send(res,201,{invoice:{...invoice,flags:validate(invoice),verified:false,review:reviews.inspect(invoice,signedIn)}});
     }
     if (req.method === 'GET' && path === '/api/invoices') {
-      const lookup = db.prepare('SELECT caseId, sync, reference FROM cases WHERE invoiceId=?');
+      const lookup = db.prepare('SELECT * FROM cases WHERE invoiceId=?');
       const rows = [...invoices.values()].map(invoice => {
-        const verification = lookup.get(invoice.id);
-        return {...invoice, flags:validate(invoice), verified:Boolean(verification), verification,review:reviews.inspect(invoice,signedIn)};
+        const record=lookup.get(invoice.id);
+        const verification=record && {caseId:record.caseId,sync:record.sync,reference:record.reference};
+        return {...invoice, flags:validate(invoice), verified:Boolean(record && trust.link(record).decision), verification,review:reviews.inspect(invoice,signedIn)};
       });
       return send(res,200,{invoices:rows,session:auth.info(req),mode:hindsight.configured?'hindsight':'local'});
     }
@@ -175,6 +180,9 @@ const server = createServer(async (req,res) => {
       const body=await bodyOf(req);
       const user=auth.authorize(req);
       if(route[2]==='evidence') return send(res,200,{review:reviews.receive(invoice.id,user,body)});
+      const resolution=evidence.candidates(invoice.vendorId).find(r=>r.invoiceId===invoice.id);
+      if(!resolution || !trust.link(resolution).decision || Date.parse(resolution.expiresAt)<=Date.now())
+        throw new RequestError(409,'No current approved resolution to synchronize.');
       await evidence.sync(invoice.id);
       return send(res,200,{review:reviews.inspect(invoice,true)});
     }
@@ -185,7 +193,8 @@ const server = createServer(async (req,res) => {
       const reviewer=auth.authorize(req);
       const review=reviews.decide(invoice.id,reviewer,body);
       if(review.resolution.memory){
-        await evidence.sync(invoice.id);
+        if(review.simulatedEligible && Date.parse(review.history.at(-1).happenedAt)+90*86400000>Date.now())
+          await evidence.sync(invoice.id);
         return send(res,200,{review:reviews.inspect(invoice,true)});
       }
       return send(res,200,{review});
@@ -199,8 +208,10 @@ const server = createServer(async (req,res) => {
       invoice=evidence.effective(original);
       const baseline = investigate(invoice);
       const memory = await readMemory(invoice);
-      const {observations,eligible,override} = assessMemory(invoice,memory.records);
+      if(JSON.stringify(evidence.effective(original))!==JSON.stringify(invoice))throw new RequestError(409,'Evidence changed. Reinvestigate.');
+      const {observations,eligible,override}=classify(invoice,memory.records,memory.ids);
       const enhanced = investigate(invoice,eligible);
+      for(const o of observations)o.influenced=enhanced.used.includes(o.caseId);
       const checks = quantityChecks(invoice,enhanced.used);
       audit(invoice.id,'investigation.complete',{mode:memory.mode, baseline:baseline.cause, enhanced:enhanced.cause, baselineAction:baseline.action, action:enhanced.action, hold:enhanced.hold, override, used:enhanced.used, firstCheck:checks[0]?.check});
       return send(res,200,{review:reviews.inspect(original,Boolean(auth.info(req).reviewer)),lineResults:invoice.lineResults,matchStatus:invoice.matchStatus,baseline,enhanced,mode:memory.mode,records:eligible.filter(c=>enhanced.used.includes(c.caseId)),override,observations,checks});
@@ -213,7 +224,7 @@ const server = createServer(async (req,res) => {
     }
     if (route[2] !== 'verify') return send(res,405,{error:'Method not allowed.'});
     const body = await bodyOf(req);
-    if (auth.enabled) auth.authorize(req);
+    const attestor=auth.enabled?auth.authorize(req):null;
     if (!body || typeof body !== 'object') return send(res,400,{error:'Expected an outcome and evidence reference.'});
     if(evidence.records(invoice.id).length) throw new RequestError(409,"Receipt investigations use approval-based memory.");
     validateOutcome(invoice, body.outcome, body.reference);
@@ -224,8 +235,9 @@ const server = createServer(async (req,res) => {
     const expiresAt = new Date(now.getTime()+90*86400000).toISOString();
     db.exec('BEGIN');
     try {
-      db.prepare('INSERT INTO cases VALUES (?,?,?,?,?,?,?,?)').run(caseId,invoice.id,invoice.vendorId,body.outcome,body.reference.trim(),now.toISOString(),expiresAt,hindsight.configured?'pending':'local');
-      audit(invoice.id,'outcome.verified',{caseId,outcome:outcomes[body.outcome].label,reference:body.reference.trim()});
+      db.prepare('INSERT INTO cases VALUES (?,?,?,?,?,?,?,?)').run(caseId,invoice.id,invoice.vendorId,body.outcome,body.reference.trim(),now.toISOString(),expiresAt,hindsight.configured && attestor?'pending':'local');
+      const event=audit(invoice.id,'outcome.verified',{caseId,outcome:outcomes[body.outcome].label,reference:body.reference.trim(),attested:Boolean(attestor)});
+      if(attestor)trust.attest(db.prepare('SELECT * FROM cases WHERE caseId=?').get(caseId),event.lastInsertRowid,attestor);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
     await syncCase(db.prepare('SELECT * FROM cases WHERE caseId=?').get(caseId));

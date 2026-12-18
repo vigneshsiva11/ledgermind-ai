@@ -460,3 +460,45 @@ test('receipt verification authorization, immutable intake and separate approval
   assert.equal(approved.simulatedEligible,true);
   assert.equal(approved.execution,'NOT_EXECUTED');
 });
+test('memory provenance survives restart, approved receipt supersedes observation, legacy rows fail closed',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'trust-'));
+  const env={LEDGER_DB:join(dir,'isolated.sqlite')};
+  let c=await start(env);
+  try{
+    let s=await c.login();
+    const call=async(path,body)=>(await c.request('/api/invoices/'+path,body,s)).data;
+    const id='INV-1041';
+    await call(id+'/verify',{outcome:'partial_delivery',reference:'SHIP-2180'});
+    const inspect=()=>call('INV-1082/investigate',{});
+    const initial=(await inspect()).observations[0];
+    assert.equal(initial.trust,'VERIFIED');
+    assert.equal(initial.influenced,true);
+    await c.stop();c=await start(env);s=await c.login();
+    assert.deepEqual((await inspect()).observations[0],initial);
+    const r=(await receive(id,receipt('GRN-TRUST',20),c,s)).data.review;
+    const ready=(await receive(id,verifyReceipt(r.resolution.items[0].id),c,s)).data.review;
+    const approved=await call(id+'/review',{action:'approve',version:ready.version});
+    const next=await inspect();
+    assert.equal(next.observations[0].trust,'SUPERSEDED');
+    assert.deepEqual(next.enhanced.used,[approved.review.resolution.memory.document]);
+    assert.equal(next.observations[1].reference,'GRN-TRUST');
+    blocked(next.review);
+    const db=new DatabaseSync(env.LEDGER_DB);
+    db.prepare('INSERT INTO cases VALUES(?,?,?,?,?,?,?,?)').run('CASE-1120','INV-1120','orion','billing_error','LEGACY',new Date().toISOString(),'2099-01-01','local');
+    db.close();
+    const legacy=(await inspect()).observations.find(o=>o.caseId==='CASE-1120');
+    assert.equal(legacy.trust,'UNVERIFIED');
+    assert.equal(legacy.influenced,false);
+  }finally{await c.stop();await rm(dir,{recursive:true,force:true});}
+});
+test('anonymous demo observations remain local context only',async()=>{
+  const c=await start({LEDGER_REVIEWER_ID:'',LEDGER_REVIEWER_HASH:''});
+  try{
+    const record=await c.request('/api/invoices/INV-1041/verify',{outcome:'partial_delivery',reference:'SHIP-DEMO'});
+    assert.equal(record.status,201);
+    const data=(await c.request('/api/invoices/INV-1082/investigate',{})).data;
+    assert.equal(data.observations[0].trust,'UNVERIFIED');
+    assert.deepEqual(data.enhanced,data.baseline);
+    blocked(data.review);
+  }finally{await c.stop();}
+});

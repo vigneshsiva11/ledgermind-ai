@@ -14,9 +14,9 @@ const comparisons = new Map();
 const verified = new Map();
 const traces = new Map();
 function updateVerification(id,record) {
-  verified.set(id,record);
+  verified.set(id,{...record,unverified:!session.reviewer});
   const invoice=invoices.find(i=>i.id===id);
-  invoice.verified=true;
+  invoice.verified=Boolean(session.reviewer);
   // A case cannot influence its own investigation. Invalidate other comparisons for this vendor.
   for(const other of invoices) {
     if(other.vendorId===invoice.vendorId && other.id!==id) comparisons.delete(other.id);
@@ -104,7 +104,7 @@ function evidenceView(result, outcome, events) {
   const latest = events.find(e=>e.event==='investigation.complete');
   const heading = '<div class="section-head"><h3 id="evidence-title">Investigation Evidence</h3>'
     +(latest ? '<a href="#decision-trace">Decision trace · '+escape(latest.happenedAt.slice(11,19))+' UTC</a>' : '')+'</div>';
-  const verifiedCase = outcome ? '<p class="case-ref">Verified case · '+escape(outcome.caseId)
+  const verifiedCase = outcome?.unverified ? '<p>Unverified local observation · '+escape(outcome.caseId)+'</p>' : outcome ? '<p class="case-ref">Verified case · '+escape(outcome.caseId)
     +' · '+escape(outcome.reference)+' · Memory '+escape(outcome.sync)+'</p>' : '';
   const rows = result.checks.map((c,index)=>{
     const pending = !c.finding || !c.record || c.finding.startsWith('Insufficient evidence') || c.finding==='Needs verification';
@@ -122,7 +122,11 @@ function evidenceView(result, outcome, events) {
       : o.status==='Contradicted by current records' ? 'Excluded. The current shipment is closed, so this earlier split delivery cannot establish an outstanding shipment.'
       : o.status==='Expired' ? 'Excluded because the observation expired.' : 'This observation did not change the recommendation.';
     return '<li><strong>Observation · '+escape(o.caseId)+' ('+escape(o.reference)+')</strong> · '+escape(o.label)
-      +' · '+escape(o.status)+' · Expiry '+escape(o.expiresAt.slice(0,10))+' UTC<p>'+reason+'</p></li>';
+      +' · '+escape(o.status)+' · Expiry '+escape(String(o.expiresAt??'Unknown').slice(0,10))+' UTC<p>'+reason+'</p>'
+      +(o.trust?'<p><strong>'+escape(o.trust)+' · '+(used?'Changed first check':'Did not influence recommendation')+'</strong> · '+escape(o.retrieved)
+        +' · '+escape(o.reason)+'</p><small>'+escape(o.invoiceId)+' · '+escape(o.po)+' · '+escape(o.lines.join(', '))
+        +' · '+escape(o.decision || 'No reviewer decision')+' · Verified at '+escape(o.decision?o.verifiedAt:'unknown')
+        +' · Created '+escape(o.createdAt)+' · v'+o.version+' · Sync '+escape(o.sync)+'</small>':'')+'</li>';
   }).join('');
   return '<section class="section evidence" aria-labelledby="evidence-title">'+heading
     +'<h4>Current evidence</h4>'+verifiedCase
@@ -192,7 +196,7 @@ function renderDetail() {
       :'<p class="sub">Run both investigations against the same current records and compare the suggested next action.</p>')
     +'</section>'+(result ? evidenceView(result,outcome,events) : '')
     +'<section class="section"><div class="section-head"><h3>Verify outcome</h3></div>'
-    +(locked()?'<p class="sub">Sign in to verify outcomes.</p>':i.verified?'<p class="sub">Verified outcome recorded.'+(outcome?' Case '+escape(outcome.caseId)+' · '+escape(outcome.reference)+' · Memory '+escape(outcome.sync)+'.':'')+'</p>'+(currentMode==='hindsight'?'<button class="secondary" id="retry">Check or retry memory sync</button>':'')
+    +(locked()?'<p class="sub">Sign in to verify outcomes.</p>':outcome?.unverified?'<p>Unverified observation. Reviewer provenance is missing.</p>':i.verified?'<p class="sub">Verified outcome recorded.'+(outcome?' Case '+escape(outcome.caseId)+' · '+escape(outcome.reference)+' · Memory '+escape(outcome.sync)+'.':'')+'</p>'+(currentMode==='hindsight'?'<button class="secondary" id="retry">Check or retry memory sync</button>':'')
       :i.review?.resolution?.items.length?'<p>Resolution memory follows authorized approval.</p>':i.lineResults && i.flags.length?'<p class="notice">Manual review required. Resolve flagged lines before recording an invoice-wide outcome.</p>'
       :i.flags.some(f=>f.code==='PARTIAL_INVOICE')?'<p class="notice">Manual review required. Check prior invoices and billing terms before recording an outcome.</p>'
       :i.flags.length?'<form id="verify"><label>Verified cause<select name="outcome" required>'
@@ -252,7 +256,7 @@ detail.addEventListener('submit',async event=>{
     try{
       const path='/api/invoices/'+row.id+(action==='sync'?'/sync-resolution':'/evidence');
       row.review=(await post(path,body)).review;
-      comparisons.delete(row.id);
+      if(action==='sync')comparisons.clear();else comparisons.delete(row.id);
       message('Receipt review updated. No money transferred.');
       await refreshTrace(row.id);
     }catch(error){message(error.message,true);form.querySelectorAll('button').forEach(b=>b.disabled=false);return;}
@@ -273,6 +277,7 @@ detail.addEventListener('submit',async event=>{
     try {
       const result=await post(path,{action,version:invoice.review.version,reason:action==='approve'?'':reason});
       invoice.review=result.review;
+      if(result.review.resolution?.memory)comparisons.clear();
       message(invoice.id+' · '+states[invoice.review.state]+'. No money transferred.');
       await refreshTrace(invoice.id);
     } catch(error) {
@@ -323,7 +328,7 @@ document.querySelector('#invoice-file').addEventListener('change',async event=>{
 try {
   ({invoices,mode:currentMode,session={}}=await request('/api/invoices'));
   renderSession();
-  for(const i of invoices) if(i.verification) verified.set(i.id,i.verification);
+  for(const i of invoices) if(i.verification) verified.set(i.id,{...i.verification,unverified:!i.verified});
   activeId=invoices[0]?.id;
   document.querySelector('#mode').textContent=currentMode==='hindsight'?'Hindsight configured':'Local demo mode';
   renderQueue();renderDetail();

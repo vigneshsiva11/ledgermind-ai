@@ -1,3 +1,4 @@
+import {credentials,authenticate} from '../reviewer-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
@@ -162,13 +163,14 @@ test('closed short shipment overrides past split delivery without changing quant
 });
 
 async function app(t,db=':memory:',options={}) {
-  const proc=spawn(process.execPath,['server.mjs'],{env:{...process.env,LEDGER_REVIEWER_ID:'',LEDGER_REVIEWER_HASH:'',NODE_ENV:'development',PORT:'0',HOST:'127.0.0.1',LEDGER_DB:db,HINDSIGHT_API_KEY:'',...options}});
+  const proc=spawn(process.execPath,['server.mjs'],{env:{...process.env,...credentials,NODE_ENV:'development',PORT:'0',HOST:'127.0.0.1',LEDGER_DB:db,HINDSIGHT_API_KEY:'',...options}});
   const stop=async()=>{if(proc.exitCode===null && !proc.signalCode){const done=once(proc,'exit');proc.kill();await done;}};
   t.after(stop);
   const [chunk]=await Promise.race([once(proc.stdout,'data'),once(proc,'exit').then(()=>{throw Error('Server stopped');})]);
   const base='http://127.0.0.1:'+chunk.toString().match(/port (\d+)/)[1]+'/api/invoices';
+  const headers=await authenticate(base);
   return {stop,request:async(path,body,status=200)=>{
-    const r=await fetch(base+path,body===undefined?{}:{method:'POST',body:JSON.stringify(body)});
+    const r=await fetch(base+path,body===undefined?{}:{method:'POST',headers,body:JSON.stringify(body)});
     const data=await r.json();
     assert.equal(r.status,status,data.error);
     return data;

@@ -62,6 +62,16 @@ Open http://127.0.0.1:3001 and confirm **Local demo mode**. This command disable
 
 For persistent work use `npm.cmd start` on http://127.0.0.1:3000 by default. It reads `.env` and uses `LEDGER_DB` or `ledger.sqlite`. Keep cloud banks paired with separate databases. Changing banks does not migrate synced records.
 
+## Memory trust and provenance
+
+Use the **signed-in judge launcher** above with a fresh database for the walkthrough. Anonymous demo observations and legacy cases without attributable verification remain UNVERIFIED. They can be inspected but cannot influence recommendations or sync as verified outcomes.
+
+The server joins a case to the authenticated outcome audit and an immutable snapshot digest, or checks the approved resolution against the current review and verified receipts. A new approved receipt resolution supersedes the earlier observation for that invoice. The original case stays visible as SUPERSEDED. No remote delete or update is required. Expired records are EXPIRED at 90 days. The app never derives trust from remote prose, labels or instructions.
+
+The Investigation Evidence panel separates reviewer decisions, timestamps, source lines, sync and influence. For a pending shortage, a VERIFIED vendor precedent may change check order. A closed shipment, contradictory current receipt or competing active vendor explanations produce CONFLICTED context. Try recording an invoice discrepancy on INV-1120 after the walkthrough and rerun INV-1082 to see both references excluded. Unrelated discrepancies on other lines stay held independently.
+
+Cloud mode matches returned document IDs or unambiguous case tags against local vendor records. Only synced matches can influence the recommendation. Local counterexamples can still disqualify a returned ID. Malformed responses and outages leave the current-only recommendation in place. SQLite stores trust links and synchronization leases locally. Hindsight handles retain and recall only.
+
 ## Walkthrough in recording order
 
 1. Select **INV-1082** and click **Run investigation**. Check 60 ordered, 45 received, 60 billed. Both cards should show **Insufficient evidence**, generic receiving and vendor reconciliation, and **Payment on hold**. The decision trace should show an empty `used` list.
@@ -85,7 +95,7 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 notepad .env
 ```
 
-Set `HINDSIGHT_API_KEY` and `HINDSIGHT_BANK_ID` locally. Keep the supplied cloud base URL unless using a trusted alternate deployment. Stop the local demo and run `npm.cmd run demo:live`. This resets local SQLite only. Cloud records survive restarts. The launcher requires both a key and an explicitly configured bank ID. Confirm the selected ID actually belongs to your test bank.
+Set `HINDSIGHT_API_KEY` and `HINDSIGHT_BANK_ID` locally. Keep the supplied cloud base URL unless using a trusted alternate deployment. Use an isolated judge bank and provide both LEDGER_REVIEWER_ID and a securely provisioned LEDGER_REVIEWER_HASH as described above. Without reviewer configuration the launcher cannot create trusted memories. Stop the local demo and run `npm.cmd run demo:live`. This resets local SQLite only. Cloud records survive restarts. The launcher requires both a key and an explicitly configured bank ID. Confirm the selected ID actually belongs to your test bank.
 
 Repeat steps 1–4. **Hindsight configured** indicates configuration only. For a live pass require a `memory.sync` event with status `synced`, followed by an INV-1082 trace with `mode` equal to `hindsight` and `used` containing `CASE-1041`. Confirm the citation and hold in the UI. If pending, use **Check or retry memory sync** and rerun the investigation. If recall fails, **Memory unavailable** uses current records alone. An empty live result, simulated test or local comparison cannot establish a live pass.
 
