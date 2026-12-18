@@ -1,0 +1,319 @@
+import test,{after,before} from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {randomBytes} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createVerifier, reviewers} from '../reviewer.mjs';
+import {fixtures} from '../ledger.mjs';
+import sample from '../public/sample-lines.json' with {type:'json'};
+
+const password=randomBytes(32).toString('hex');
+const reviewer='review-'+randomBytes(5).toString('hex');
+const hash=await createVerifier(password);
+const options={...process.env,HOST:'127.0.0.1',PORT:'0',NODE_ENV:'development',
+  LEDGER_DB:':memory:',HINDSIGHT_API_KEY:'',LEDGER_REVIEWER_ID:reviewer,LEDGER_REVIEWER_HASH:hash};
+const endpoint=id=>'/api/invoices/'+id+'/review';
+const exact=(id,changes={})=>({...fixtures[4],id:'INV-'+id,po:'PO-'+id,...changes});
+
+async function start(env={}) {
+  const child=spawn(process.execPath,['server.mjs'],{env:{...options,...env}});
+  const msg=await Promise.race([once(child.stdout,'data'),once(child,'exit').then(()=>{throw Error('startup failed');})]);
+  const origin='http://127.0.0.1:'+msg[0].toString().match(/port (\d+)/)[1];
+  async function request(path,body,session={},headers={}) {
+    const response=await fetch(origin+path,{method:body===undefined?'GET':'POST',
+      headers:{origin,'content-type':'application/json',...session,...headers},
+      body:body===undefined?undefined:typeof body==='string'?body:JSON.stringify(body)});
+    const data=await response.json();
+    return {data,status:response.status,cookie:response.headers.get('set-cookie')};
+  }
+  async function login() {
+    const result=await request('/api/login',{id:reviewer,password});
+    assert.equal(result.status,200);
+    assert.ok(/HttpOnly/i.test(result.cookie) && /Secure/i.test(result.cookie) && /SameSite=Strict/i.test(result.cookie));
+    return {cookie:result.cookie.split(';')[0],'x-csrf-token':result.data.csrf};
+  }
+  const stop=async()=>{if(child.exitCode===null && !child.signalCode){const done=once(child,'exit');child.kill();await done;}};
+  return {request,login,stop};
+}
+let api,session;
+before(async()=>{api=await start();session=await api.login();});
+after(async()=>{await api?.stop();});
+async function review(id,client=api,identity=session) {
+  const result=await client.request(endpoint(id),undefined,identity);
+  assert.equal(result.status,200);
+  return result.data.review;
+}
+async function add(input) {
+  const r=await api.request('/api/invoices',input,session);
+  assert.equal(r.status,201);
+  return r.data.invoice.review;
+}
+async function act(id,action,reason,version) {
+  return api.request(endpoint(id),{action,reason,version:version ?? (await review(id)).version},session);
+}
+function blocked(r) {
+  assert.equal(r.paymentHold,true);
+  assert.equal(r.simulatedEligible,false);
+  assert.equal(r.execution,'NOT_EXECUTED');
+}
+
+test('exact match starts pending, without simulated eligibility',async()=>{
+  const r=await review('INV-1125');
+  assert.equal(r.match,'EXACT_MATCH');
+  assert.equal(r.state,'PENDING_REVIEW');
+  assert.ok(r.actions.includes('approve'));
+  blocked(r);
+});
+test('authorized approval changes only simulated eligibility',async()=>{
+  await add(exact(7000));
+  const r=await act('INV-7000','approve');
+  assert.equal(r.status,200);
+  assert.equal(r.data.review.state,'APPROVED');
+  assert.equal(r.data.review.simulatedEligible,true);
+  assert.equal(r.data.review.paymentHold,false);
+  assert.equal(r.data.review.execution,'NOT_EXECUTED');
+  assert.equal(r.data.review.history[0].reviewer,reviewer);
+});
+test('no reviewer configuration disables decisions and login',async t=>{
+  const client=await start({LEDGER_REVIEWER_ID:'',LEDGER_REVIEWER_HASH:''});
+  t.after(client.stop);
+  assert.equal((await client.request('/api/login',{id:reviewer,password})).status,403);
+  assert.equal((await client.request(endpoint('INV-1125'),{action:'approve'},session)).status,403);
+});
+test('forged user, role, approval and payment fields are rejected',async()=>{
+  const path=endpoint('INV-1125');
+  const body={action:'approve',version:(await review('INV-1125')).version,role:'reviewer',userId:reviewer,approved:true,paid:true};
+  assert.equal((await api.request(path,body)).status,401);
+  assert.equal((await api.request(path,body,session)).status,400);
+  const forged=await add(exact(7001,{review:{state:'APPROVED'},paid:true,hold:false}));
+  blocked(forged);
+});
+test('unauthenticated or forged sessions cannot approve or write evidence',async()=>{
+  for (const path of [endpoint('INV-1125'),'/api/invoices/INV-1041/verify','/api/invoices','/api/invoices/INV-1041/retry']) {
+    assert.equal((await api.request(path,{})).status,401);
+    assert.equal((await api.request(path,{}, {cookie:'__Host-LedgerMind='+randomBytes(32).toString('hex')})).status,401);
+  }
+  blocked(await review('INV-1125'));
+});
+for (const [name,invoice] of [
+  ['quantity mismatch',exact(7010,{received:20})],['unit price',exact(7011,{billedPaise:1})],
+  ['partial receipt',exact(7012,{received:20,billed:20})],['partial invoice',exact(7013,{billed:20})],
+  ['overbilling',exact(7014,{billed:26})],['missing GRNs',{...sample,id:'INV-7015',po:'PO-7015',receipts:[]}],
+  ['conflicting GRNs',{...sample,id:'INV-7016',po:'PO-7016',receipts:[...sample.receipts,{...sample.receipts[0],received:6}]}],
+  ['multi-line shortage',{...sample,id:'INV-7017',po:'PO-7017',lines:sample.poLines.map(l=>({...l,billed:l.ordered,billedPaise:l.agreedPaise}))}]
+]) {
+  test(name+' blocks direct approval',async()=>{
+    const initial=await add(invoice);
+    assert.equal(initial.state,'ON_HOLD');
+    const response=await act(invoice.id,'approve');
+    assert.equal(response.status,409);
+    const current=await review(invoice.id);
+    assert.deepEqual(current,initial);blocked(current);
+  });
+}
+test('reject with reason preserves the invoice and records a final decision',async()=>{
+  await add(exact(7020));
+  const r=await act('INV-7020','reject','Incorrect supplier');
+  assert.equal(r.data.review.state,'REJECTED');blocked(r.data.review);
+  assert.equal(r.data.review.history[0].reason,'Incorrect supplier');
+  assert.ok((await api.request('/api/invoices')).data.invoices.some(i=>i.id==='INV-7020'));
+});
+test('reject and evidence request require a substantive reason',async()=>{
+  for (const action of ['reject','request_evidence']) for (const reason of [undefined,' ','a'.repeat(501),false,'bad\nline'])
+    assert.equal((await act('INV-1125',action,reason)).status,400);
+  assert.equal((await review('INV-1125')).revision,0);
+});
+test('requesting evidence blocks approval even on a match and allows rejection',async()=>{
+  await add(exact(7021));
+  const r=await act('INV-7021','request_evidence','Need the receiving log');
+  assert.equal(r.data.review.state,'NEEDS_EVIDENCE');blocked(r.data.review);
+  assert.equal((await act('INV-7021','approve')).status,409);
+  assert.equal((await act('INV-7021','reject','Missing receipt')).status,200);
+});
+test('terminal states reject conflicting actions',async()=>{
+  for (const [n,action,next] of [[7022,'approve','reject'],[7023,'reject','approve']]) {
+    await add(exact(n));
+    const id='INV-'+n;
+    const accepted=await act(id,action,'Checked');
+    assert.equal(accepted.status,200);
+    assert.equal((await act(id,next,'Different')).status,409);
+    assert.deepEqual(await review(id),accepted.data.review);
+  }
+});
+test('idempotent retry and duplicate invoice cannot create a second approval',async()=>{
+  const initial=await add(exact(7024));
+  for (let i=0;i<2;i++) assert.equal((await act('INV-7024','approve','',initial.version)).status,200);
+  assert.equal((await api.request('/api/invoices',exact(7024,{billed:99}),session)).status,409);
+  assert.equal((await review('INV-7024')).history.length,1);
+});
+test('concurrent approval and rejection commit one decision',async()=>{
+  const initial=await add(exact(7025));
+  const results=await Promise.all(['approve','reject','approve'].map(action=>act('INV-7025',action,'Checked',initial.version)));
+  assert.deepEqual([...new Set(results.map(r=>r.status))].sort(),[200,409]);
+  assert.equal((await review('INV-7025')).history.length,1);
+});
+test('stale version cannot approve after evidence is requested',async()=>{
+  const initial=await add(exact(7026));
+  await act('INV-7026','request_evidence','Missing reference');
+  assert.equal((await act('INV-7026','approve','',initial.version)).status,409);
+  blocked(await review('INV-7026'));
+});
+test('audit has identity, action, transitions, reason, timestamp and snapshot without session secrets',async()=>{
+  const initial=await add(exact(7027));
+  await act('INV-7027','request_evidence','Check shipment');
+  await act('INV-7027','reject','Supplier confirmed');
+  const r=await review('INV-7027');
+  assert.deepEqual(r.history.map(h=>h.previousState),['PENDING_REVIEW','NEEDS_EVIDENCE']);
+  assert.deepEqual(r.history.map(h=>h.newState),['NEEDS_EVIDENCE','REJECTED']);
+  const path='/api/invoices/INV-7027/audit';
+  const trace=(await api.request(path,undefined,session)).data.events.filter(e=>e.event==='review.decision');
+  assert.equal(trace.length,2);
+  const first=JSON.parse(trace[1].detail);
+  assert.equal(first.invoiceId,'INV-7027');assert.equal(first.reviewer,reviewer);
+  assert.equal(first.action,'request_evidence');assert.equal(first.reason,'Check shipment');
+  assert.equal(first.snapshot,initial.snapshot);assert.equal(first.happenedAt,trace[1].happenedAt);
+  assert.ok(Number.isFinite(Date.parse(first.happenedAt)));
+  for(const secret of [password,hash,...Object.values(session)]) assert.ok(!JSON.stringify(trace).includes(secret));
+  assert.equal((await api.request(path)).data.events.some(e=>e.event==='review.decision'),false);
+  assert.equal((await api.request(endpoint('INV-7027'))).data.review.history,undefined);
+});
+test('memory and verification never change approval state or release a hold',async()=>{
+  const path='/api/invoices/';
+  await api.request(path+'INV-1041/verify',{outcome:'partial_delivery',reference:'SHIP-2180'},session);
+  for (const id of ['INV-1041','INV-1082','INV-1120']) {
+    const before=await review(id);
+    const result=await api.request(path+id+'/investigate',{},session);
+    assert.equal(result.data.enhanced.hold,true);
+    assert.equal((await act(id,'approve')).status,409);
+    assert.deepEqual(await review(id),before);
+    blocked(before);
+  }
+});
+test('malformed, missing, oversized and invalid requests fail without changes',async()=>{
+  const path=endpoint('INV-1125');
+  const initial=await review('INV-1125');
+  for (const body of ['', '{', null, [],{}, {action:'pay',version:initial.version},{action:'approve',version:0}])
+    assert.equal((await api.request(path,body,session)).status,400);
+  assert.equal((await api.request(path,'a'.repeat(8500),session)).status,413);
+  assert.equal((await api.request(path,{},session,{'content-type':'text/plain'})).status,415);
+  assert.deepEqual(await review('INV-1125'),initial);
+});
+test('same-origin and session-specific CSRF checks apply to writes and login',async()=>{
+  const path=endpoint('INV-1125');
+  const other=await api.login();
+  for (const headers of [{origin:'https://example.invalid'},{'x-csrf-token':''},{'x-csrf-token':other['x-csrf-token']},{'sec-fetch-site':'cross-site'}])
+    assert.equal((await api.request(path,{},session,headers)).status,403);
+  assert.equal((await api.request('/api/login',{id:reviewer,password},{},{origin:'null'})).status,403);
+  assert.equal((await api.request('/api/logout',{},other)).status,200);
+  assert.equal((await api.request(path,{},other)).status,401);
+});
+test('bad credentials and throttling fail closed',async t=>{
+  const c=await start();t.after(c.stop);
+  for (let i=0;i<6;i++) assert.equal((await c.request('/api/login',{id:reviewer,password:'incorrect'})).status,401);
+  assert.equal((await c.request('/api/login',{id:reviewer,password})).status,429);
+});
+test('sessions expire server-side after 30 minutes even with a valid cookie and CSRF token',async t=>{
+  const old=[process.env.LEDGER_REVIEWER_ID,process.env.LEDGER_REVIEWER_HASH];
+  process.env.LEDGER_REVIEWER_ID=reviewer;
+  process.env.LEDGER_REVIEWER_HASH=hash;
+  const auth=reviewers();
+  ['LEDGER_REVIEWER_ID','LEDGER_REVIEWER_HASH'].forEach((key,i)=>{
+    if (old[i]===undefined) delete process.env[key]; else process.env[key]=old[i];
+  });
+  const req={headers:{origin:'http://127.0.0.1:3002',host:'127.0.0.1:3002','content-type':'application/json'}};
+  const result=await auth.login(req,{setHeader:(key,value)=>{req.headers.cookie=value.split(';')[0];}},{id:reviewer,password});
+  req.headers['x-csrf-token']=result.csrf;
+  assert.equal(auth.authorize(req),reviewer);
+  const later=Date.now()+31*60*1000;
+  t.mock.method(Date,'now',()=>later);
+  assert.throws(()=>auth.authorize(req),e=>e.status===401);
+  assert.equal(auth.info(req).reviewer,null);
+});
+
+test('unsafe binding, malformed reviewer setup and production refuse startup',async()=>{
+  for (const bad of [{HOST:'0.0.0.0'},{LEDGER_REVIEWER_HASH:''},{NODE_ENV:'production'}]) {
+    const child=spawn(process.execPath,['server.mjs'],{env:{...options,...bad}});
+    const [status]=await once(child,'exit');
+    assert.notEqual(status,0);
+  }
+});
+
+test('repeatable migration, restart, stale data, rollback and append-only decision history',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'ledger-review-'));
+  const LEDGER_DB=join(dir,'review.sqlite');
+  let a,b,db;
+  try {
+    db=new DatabaseSync(LEDGER_DB);
+    db.exec('CREATE TABLE imported_invoices(id TEXT PRIMARY KEY,data TEXT NOT NULL)');
+    const save=db.prepare('INSERT INTO imported_invoices VALUES (?,?)');
+    for (const n of [8000,8001]) save.run('INV-'+n,JSON.stringify(exact(n)));
+    a=await start({LEDGER_DB});
+    const who=await a.login();
+    const initial=await review('INV-8000',a,who);
+    const body={action:'approve',version:initial.version};
+    db.exec("CREATE TRIGGER break_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT,'fault'); END;");
+    assert.equal((await a.request(endpoint('INV-8000'),body,who)).status,500);
+    assert.equal(db.prepare('SELECT count(*) n FROM review_decisions').get().n,0);
+    db.exec('DROP TRIGGER break_audit');
+    assert.equal((await a.request(endpoint('INV-8000'),body,who)).status,200);
+    assert.throws(()=>db.exec("UPDATE review_decisions SET reviewer='changed'"),/append-only/);
+    assert.throws(()=>db.exec('DELETE FROM audit'),/append-only/);
+    const stale=await review('INV-8001',a,who);
+    db.prepare('UPDATE imported_invoices SET data=? WHERE id=?').run(JSON.stringify(exact(8001,{received:20})),'INV-8001');
+    assert.equal((await a.request(endpoint('INV-8001'),{action:'approve',version:stale.version},who)).status,409);
+    await a.stop();
+    b=await start({LEDGER_DB});
+    assert.equal((await b.request(endpoint('INV-8000'),body,who)).status,401);
+    const newer=await b.login();
+    const persisted=await review('INV-8000',b,newer);
+    assert.equal(persisted.state,'APPROVED');
+    assert.equal(persisted.history.length,1);
+    assert.equal(persisted.execution,'NOT_EXECUTED');
+    blocked(await review('INV-8001',b,newer));
+    assert.equal(db.prepare('SELECT count(*) n FROM imported_invoices').get().n,2);
+  } finally {
+    await a?.stop();await b?.stop();db?.close();
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+test('independent server processes serialize decisions against the same database',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'ledger-race-'));
+  const LEDGER_DB=join(dir,'review.sqlite');
+  let a,b;
+  try {
+    a=await start({LEDGER_DB});
+    b=await start({LEDGER_DB});
+    const who=await a.login(), other=await b.login();
+    const id='INV-1125',path=endpoint(id);
+    const {version}=await review(id,a,who);
+    const results=await Promise.all([
+      a.request(path,{action:'approve',version},who),
+      b.request(path,{action:'reject',reason:'Disputed',version},other)
+    ]);
+    assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+    const winner=await review(id,a,who);
+    assert.equal(winner.history.length,1);
+    assert.deepEqual(await review(id,b,other),winner);
+    assert.equal(winner.execution,'NOT_EXECUTED');
+  } finally {
+    await a?.stop();await b?.stop();
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('new verification evidence invalidates outstanding decision forms',async()=>{
+  const id='INV-7040';
+  const initial=await add(exact(7040,{received:15,shipment:'confirmed'}));
+  const verification=await api.request('/api/invoices/'+id+'/verify',{outcome:'partial_delivery',reference:'GRN-7040'},session);
+  assert.equal(verification.status,201);
+  const response=await act(id,'reject','Based on older evidence',initial.version);
+  assert.equal(response.status,409);
+  const current=await review(id);
+  assert.notEqual(current.version,initial.version);
+  assert.equal(current.revision,0);
+  blocked(current);
+});

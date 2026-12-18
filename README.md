@@ -1,6 +1,41 @@
 # LedgerMind AI
 
-LedgerMind compares one purchase order, one goods receipt and one supplier invoice for a single SKU. A verified vendor observation can change the first investigation step. Only current records determine the payment hold. This prototype has no payment execution, login or ERP integration. Use synthetic data only.
+LedgerMind compares supplier invoices with purchase order lines and goods receipts. It accepts both single-SKU records and itemized invoices with multiple deliveries. A verified vendor observation can change the first investigation step. Current records determine matching eligibility. Only an authenticated reviewer can approve an eligible invoice for simulated processing. This prototype has no payment execution or ERP integration. Use synthetic data only.
+
+## Local reviewer walkthrough on Windows
+
+Use a trusted, single-user Windows machine with Chrome, PowerShell 7.1+ and Node.js 24+. Open a **fresh PowerShell window** in the directory containing package.json. Run the following as the trusted local operator. Choose a pseudonymous ID (1–48 letters, digits, underscores or hyphens) and a unique passphrase of at least 14 characters, at most 256 UTF-8 bytes. Keep the passphrase out of files, command arguments, decision reasons and recordings.
+
+```powershell
+$env:Path = "C:\Program Files\nodejs;" + $env:Path
+node -v
+npm.cmd test
+$env:LEDGER_REVIEWER_ID = Read-Host 'Reviewer ID'
+Read-Host -MaskInput 'Set local passphrase' | node .\judge.mjs
+```
+
+1. Open http://127.0.0.1:3002 in Chrome and sign in with the same ID and passphrase. Use the exact loopback address. The launcher uses local demo memory and a separate judge.sqlite file. To use a new disposable database, set `$env:JUDGE_DB = ':memory:'` before launching.
+2. Choose INV-1125. Confirm **Exact match**, **Pending review** and **Payment blocked**. Approve. Check **Eligible for simulated processing** and **No money transferred**. Reload, reselect the invoice and inspect the decision history.
+3. Choose INV-1124. Approval is unavailable. Enter a synthetic price discrepancy reason and reject. The original invoice remains in the queue.
+4. Request evidence for INV-1082 with a reason. Run the investigation, verify INV-1041 using SHIP-2180, then investigate INV-1082 and INV-1120. Confirm that neither history nor outcome verification can clear the workflow hold. Import the multi-line sample and check INV-2201.
+5. Sign out. Stop with Ctrl+C and close the dedicated PowerShell window. Restarting with the same database keeps decisions. The trusted operator provisions the identity at each start. There is no browser registration. Use the same ID when resuming the review.
+
+### Review rules and security boundary
+
+| State | Permitted reviewer actions |
+|---|---|
+| PENDING_REVIEW (exact match) | Approve, reject, request evidence |
+| ON_HOLD (any unresolved discrepancy) | Reject, request evidence |
+| NEEDS_EVIDENCE | Reject only |
+| APPROVED or REJECTED | None |
+
+Reject and request evidence require a one-line reason of 1–500 characters. No override or evidence-resolution workflow exists. Verification records a historical outcome only. An exact match by itself never authorizes payment. The comparison cards describe deterministic matching. Use the separate review.paymentHold, review.simulatedEligible and review.execution fields for workflow status. Execution always remains NOT_EXECUTED.
+
+- GET /api/session reports reviewer configuration and the current session. POST /api/login requires JSON with id and password and the exact browser Origin. POST /api/logout revokes the session. Six login attempts per minute are permitted across this local instance. Sessions expire after 30 minutes or server restart. Sign in again after expiration.
+- The launcher derives a random-salt scrypt verifier and sets LEDGER_REVIEWER_HASH in the process environment. The server expects a 16-byte salt and a 32-byte derived key, both lowercase hex separated by a colon (N=32768, r=8, p=3). It trusts only the configured ID and verifier. With neither setting, decisions and login are disabled. Incomplete configuration fails startup.
+- GET /api/invoices/:id/review returns state and an opaque version. Authenticated reviewers also receive history. POST to the same path with action (approve, reject or request_evidence), version and optional reason. When reviewer mode is configured, all invoice writes and logout require the same-origin JSON request, server-side session cookie and X-CSRF-Token from that session. A stale version or disallowed transition returns 409. An identical retry of the last decision with its original version returns the existing result.
+- A SQLite write transaction rechecks the original imported records, matching result, verified evidence and latest revision. An append-only review_decisions table and review.decision audit entries record the reviewer, time, reason, transition and snapshot digest. Approval is never sent to Hindsight.
+- This is an HTTP loopback judging build. The Secure, HttpOnly, SameSite=Strict session cookie relies on Chrome's loopback support. Do not expose it with port forwarding, a proxy or a shared machine. The server refuses non-loopback binding and NODE_ENV=production. Synthetic invoice data and workflow summaries remain readable locally. Protect local OS, database and server access. Network deployment would require TLS, centrally managed identities and permissions, independent tamper-resistant audit storage and operational controls.
 
 ## Run a clean demo on Windows
 
@@ -44,10 +79,28 @@ Set `HINDSIGHT_API_KEY` and `HINDSIGHT_BANK_ID` locally. Keep the supplied cloud
 
 Repeat steps 1–4. **Hindsight configured** indicates configuration only. For a live pass require a `memory.sync` event with status `synced`, followed by an INV-1082 trace with `mode` equal to `hindsight` and `used` containing `CASE-1041`. Confirm the citation and hold in the UI. If pending, use **Check or retry memory sync** and rerun the investigation. If recall fails, **Memory unavailable** uses current records alone. An empty live result, simulated test or local comparison cannot establish a live pass.
 
+## Multi-line invoices and deliveries
+
+Run the local demo, choose **Download multi-line sample**, then import the downloaded [JSON](public/sample-lines.json). Select INV-2201 and run the investigation. The laptop matches, the monitor has 15 received against 20 billed, and the keyboard has 30 received against 25 billed. Expect **Review required** and payment on hold on both cards.
+
+Use the same POST /api/invoices endpoint with the usual id, vendor, vendorId, po, due and shipment fields. Each itemized invoice carries three arrays.
+
+| Array | Fields per row | Meaning |
+|---|---|---|
+| poLines | lineId, sku, ordered, agreedPaise | Complete PO snapshot with stable line IDs |
+| receipts | lineId, sku, receiptId, received | One delivery per receipt and line. Omitted or empty means no new receipt evidence. |
+| lines | lineId, sku, billed, billedPaise | Current invoice only, at least one line |
+
+- Use case-sensitive string identifiers and nonnegative safe integers for units and paise. Repeat the same PO line IDs on subsequent bills. A SKU can appear on several lines. The line ID and SKU must agree. Duplicate PO or invoice line IDs and invalid numbers return HTTP 400. Duplicate invoice IDs return 409 and are audited.
+- Receipt IDs are unique per vendor, PO and line. Earlier receipts carry forward. Identical repeats count once, conflicting quantities require review and leave the received total unknown. Unreceived units show the balance. A separate record must confirm a shipment. Shipment status applies to the whole order.
+- Each import uses earlier SQLite imports in insertion order for that vendor and PO. Earlier billed units count toward overbilling checks regardless of approval. A later bill never changes an earlier snapshot. Fixtures and Hindsight observations are excluded from these totals. Legacy single-SKU imports use the SKU within a vendor and PO and treat received as a cumulative snapshot. Keep each imported PO in one format.
+- The list, import and investigation responses include lineResults and matchStatus for itemized invoices and repeated legacy bills. Each line has a primary classification, all discrepancy codes and an explanation. amountDeltaPaise is a signed decimal integer string equal to the unit-price difference times the current billed units. Missing evidence is shown as unknown. The 8 KB JSON limit still applies.
+- Any unresolved line holds the invoice. Billing 40 units followed by 60 against 100 received leaves zero unbilled, but both invoices still need manual review. Invoice-wide outcome recording is disabled on line-level reviews to avoid retaining a single cause for unrelated discrepancies. Existing single-invoice verification and memory sync are unchanged.
+
 ## Implementation and limits
 
 - `ledger.mjs` checks billed quantities against receipt and order ceilings and compares integer unit prices in paise. When billed units are below received units, payment stays on hold for manual review of billing terms and prior invoices. The prototype does not dispatch a task to an external reviewer.
-- `server.mjs` validates structured JSON, records exact ID duplicates, and stores outcomes and audit events. The reviewer supplies a reference. The app does not authenticate the reviewer or fetch proof from a warehouse.
+- `server.mjs` validates structured JSON, records exact ID duplicates, and stores outcomes and audit events. The reviewer supplies a reference. Reviewer mode authenticates the operator. In the unconfigured local demo, synthetic outcome verification remains available. The app does not fetch proof from a warehouse.
 - `hindsight.mjs` sends vendor-tagged summaries and resolves recalled IDs through locally verified, synced, unexpired cases. Observation lifetime is 90 days.
 - `public/` contains the workspace. `test/workflow.test.mjs` exercises rules, HTTP behavior and a simulated Hindsight service. The automated tests run independently of cloud access.
 - PDF/OCR, LLM tool calling, policy promotion, Reflect prevention and fuzzy duplication are outside this build.

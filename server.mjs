@@ -1,10 +1,18 @@
 import {createServer} from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
 import {readFile} from 'node:fs/promises';
-import {fileURLToPath} from 'node:url';
-import {fixtures, validate, investigate, validateOutcome, outcomes, quantityChecks, assessMemory} from './ledger.mjs';
+import {reviewers,RequestError} from './reviewer.mjs';
+import {reviewStore} from './reviews.mjs';
+import {fixtures, matchAmounts, invalidMatchFields, validate, investigate, validateOutcome, outcomes, quantityChecks, assessMemory} from './ledger.mjs';
+import {lineInput, matchLines, LineError} from './lines.mjs';
 import * as hindsight from './hindsight.mjs';
 
+const host=process.env.HOST || '127.0.0.1';
+const port=Number(process.env.PORT || 3000);
+if (process.env.NODE_ENV==='production' || !['localhost','127.0.0.1'].includes(host) ||
+    !Number.isInteger(port) || port<0 || port>65535)
+  throw Error('This judging server requires a local loopback host, valid port and non-production mode.');
+const auth=reviewers();
 const db = new DatabaseSync(process.env.LEDGER_DB || 'ledger.sqlite');
 db.exec(`
   CREATE TABLE IF NOT EXISTS imported_invoices (id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -21,19 +29,61 @@ db.exec(`
 const audit = (id, event, detail) => db.prepare('INSERT INTO audit(invoiceId,event,detail,happenedAt) VALUES (?,?,?,?)').run(id,event,JSON.stringify(detail),new Date().toISOString());
 const cases = vendorId => db.prepare('SELECT * FROM cases WHERE vendorId=? ORDER BY verifiedAt DESC').all(vendorId);
 const invoices = new Map(fixtures.map(invoice => [invoice.id, invoice]));
-for (const row of db.prepare('SELECT * FROM imported_invoices').all()) invoices.set(row.id, JSON.parse(row.data));
+// Reconstruct each import as of its original intake, including after a restart.
+const byOrder = new Map();
+const orderKey = i => i.vendorId+':'+i.po;
+function prepare(input, earlier=byOrder.get(orderKey(input)) || []) {
+  if (!input.lines && !earlier.length) return input;
+  if (earlier.some(i=>Boolean(i.lines)!==Boolean(input.lines)))
+    throw new LineError('INVALID_LINE: Do not mix single-SKU and line-based imports on one PO.');
+  if (input.lines) return {...input,...matchLines(input,earlier)};
+  // Legacy receipts are cumulative snapshots, not additional deliveries.
+  const single = i => ({...i,poLines:[{lineId:i.sku,sku:i.sku,ordered:i.ordered,agreedPaise:i.agreedPaise}],
+    lines:[{lineId:i.sku,sku:i.sku,billed:i.billed,billedPaise:i.billedPaise}],
+    receipts:i===input ? [{lineId:i.sku,sku:i.sku,received:i.received,receiptId:'GRN-'+i.po.slice(3)}] : []});
+  const sameSku = earlier.filter(i=>i.sku===input.sku);
+  return sameSku.length ? {...input,...matchLines(single(input),sameSku.map(single))} : input;
+}
+function register(input,invoice) {
+  const key = orderKey(input);
+  if (!byOrder.has(key)) byOrder.set(key,[]);
+  byOrder.get(key).push(input);
+  invoices.set(input.id,invoice);
+}
+for (const row of db.prepare('SELECT data FROM imported_invoices ORDER BY rowid').all()) {
+  const input = JSON.parse(row.data);
+  register(input,prepare(input));
+}
+const reviews=reviewStore(db,id=>{
+  // Rebuild the original matching snapshot under the decision write lock.
+  const stored=db.prepare('SELECT rowid,data FROM imported_invoices WHERE id=?').get(id);
+  let invoice=fixtures.find(i=>i.id===id);
+  if (stored) {
+    const data=JSON.parse(stored.data);
+    const previous=db.prepare('SELECT data FROM imported_invoices WHERE rowid<? ORDER BY rowid')
+      .all(stored.rowid).map(row=>JSON.parse(row.data)).filter(i=>orderKey(i)===orderKey(data));
+    invoice=prepare(data,previous);
+  }
+  if (!invoice || invoice.id!==id || JSON.stringify(invoice)!==JSON.stringify(invoices.get(id)))
+    throw new RequestError(409,'Invoice data changed. Refresh the server and recheck the records.');
+  return invoice;
+});
 const synchronizing = new Set();
 function send(res, status, payload) {
   res.writeHead(status, {'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});
   res.end(JSON.stringify(payload));
 }
 async function bodyOf(req) {
-  let body = '';
+  let bytes=0;
+  const chunks=[];
   for await (const chunk of req) {
-    body += chunk;
-    if (body.length > 8192) throw new Error('Request is too large.');
+    bytes+=chunk.length;
+    if (bytes>8192) throw new RequestError(413,'Request is too large.');
+    chunks.push(chunk);
   }
-  return JSON.parse(body);
+  const text=Buffer.concat(chunks).toString('utf8');
+  if (text.includes('\uFFFD')) throw new RequestError(400,'Invalid text encoding.');
+  return JSON.parse(text);
 }
 async function syncCase(record) {
   if (!hindsight.configured || record.sync === 'synced' || synchronizing.has(record.caseId)) return;
@@ -54,22 +104,37 @@ async function readMemory(invoice) {
     return {mode:'hindsight', records:candidates.filter(c => c.sync === 'synced' && references.has(c.caseId))};
   } catch { return {mode:'unavailable',records:[]}; }
 }
-const assets = new Map([['/',['index.html','text/html']],['/app.js',['app.js','text/javascript']],['/style.css',['style.css','text/css']],['/sample-invoice.json',['sample-invoice.json','application/json']]]);
+const assets = new Map([['/',['index.html','text/html']],['/app.js',['app.js','text/javascript']],['/style.css',['style.css','text/css']],['/sample-lines.json',['sample-lines.json','application/json']],['/sample-invoice.json',['sample-invoice.json','application/json']]]);
 const server = createServer(async (req,res) => {
-  const path = new URL(req.url, 'http://localhost').pathname;
   try {
+    const actualPort=server.address().port;
+    if (!['127.0.0.1:'+actualPort,'localhost:'+actualPort].includes(req.headers.host))
+      return send(res,403,{error:'Invalid local host.'});
+    if (!req.url.startsWith('/') || req.url.startsWith('//')) return send(res,400,{error:'Invalid path.'});
+    const path=req.url.split('?')[0];
+    if (req.method==='POST' && req.headers.origin && req.headers.origin!=='http://'+req.headers.host)
+      return send(res,403,{error:'Cross-origin request rejected.'});
+    if (path==='/favicon.ico') { res.writeHead(204); return res.end(); }
+    if (req.method==='GET' && path==='/api/session') return send(res,200,auth.info(req));
+    if (req.method==='POST' && path==='/api/login') return send(res,200,await auth.login(req,res,await bodyOf(req)));
+    if (req.method==='POST' && path==='/api/logout') return send(res,200,auth.logout(req,res));
+    const signedIn=Boolean(auth.info(req).reviewer);
+    if (auth.enabled && req.method==='POST') auth.authorize(req);
     if (req.method === 'GET' && assets.has(path)) {
       const [file,type] = assets.get(path);
       const data = await readFile(new URL('./public/'+file,import.meta.url));
-      res.writeHead(200,{'content-type':type+'; charset=utf-8','x-content-type-options':'nosniff','content-security-policy':"default-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"});
+      res.writeHead(200,{'content-type':type+'; charset=utf-8','x-content-type-options':'nosniff','content-security-policy':"default-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"});
       return res.end(data);
     }
     if (req.method === 'POST' && path === '/api/invoices') {
       const input = await bodyOf(req);
-      const strings = ['id','vendor','vendorId','po','sku','due','shipment'];
-      const amounts = ['ordered','received','billed','agreedPaise','billedPaise'];
-      if (!input || strings.some(key => typeof input[key] !== 'string' || !input[key].trim() || input[key].length > 80)
-        || amounts.some(key => !Number.isSafeInteger(input[key]) || input[key] < 0)
+      if (auth.enabled) auth.authorize(req);
+      const structured = input && ['lines','poLines','receipts'].some(key=>Object.hasOwn(input,key));
+      const strings = ['id','vendor','vendorId','po','due','shipment'];
+      if (!structured) strings.push('sku');
+      const invalid = structured ? [] : invalidMatchFields(input);
+      if (invalid.length) return send(res,400,{error:'Missing or invalid invoice fields: '+invalid.join(', ')+'. Quantities and prices in paise must be non-negative safe integers.'});
+      if (strings.some(key => typeof input[key] !== 'string' || !input[key].trim() || input[key].length > 80)
         || !/^INV-[0-9]{1,12}$/.test(input.id) || !/^PO-[0-9]{1,12}$/.test(input.po)
         || !/^[a-z0-9-]{1,24}$/.test(input.vendorId) || !/^\d{4}-\d{2}-\d{2}$/.test(input.due)
         || !['confirmed','pending_confirmation','closed'].includes(input.shipment)) {
@@ -79,25 +144,35 @@ const server = createServer(async (req,res) => {
         audit(input.id,'intake.duplicate',{suppliedVendorId:input.vendorId,suppliedPo:input.po});
         return send(res,409,{error:'This invoice ID already exists. The duplicate submission was recorded in its decision trace.'});
       }
-      const invoice = Object.fromEntries([...strings,...amounts].map(key => [key,input[key]]));
-      db.prepare('INSERT INTO imported_invoices VALUES (?,?)').run(invoice.id,JSON.stringify(invoice));
-      invoices.set(invoice.id,invoice);
+      const keys = structured ? strings : [...strings,...matchAmounts];
+      const data = Object.fromEntries(keys.map(key=>[key,input[key]]));
+      if (structured) Object.assign(data,lineInput(input));
+      const invoice = prepare(data);
+      db.prepare('INSERT INTO imported_invoices VALUES (?,?)').run(invoice.id,JSON.stringify(data));
+      register(data,invoice);
       audit(invoice.id,'intake.imported',{flags:validate(invoice).map(f=>f.code)});
-      return send(res,201,{invoice:{...invoice,flags:validate(invoice),verified:false}});
+      return send(res,201,{invoice:{...invoice,flags:validate(invoice),verified:false,review:reviews.inspect(invoice,signedIn)}});
     }
     if (req.method === 'GET' && path === '/api/invoices') {
       const lookup = db.prepare('SELECT caseId, sync, reference FROM cases WHERE invoiceId=?');
       const rows = [...invoices.values()].map(invoice => {
         const verification = lookup.get(invoice.id);
-        return {...invoice, flags:validate(invoice), verified:Boolean(verification), verification};
+        return {...invoice, flags:validate(invoice), verified:Boolean(verification), verification,review:reviews.inspect(invoice,signedIn)};
       });
-      return send(res,200,{invoices:rows,mode:hindsight.configured?'hindsight':'local'});
+      return send(res,200,{invoices:rows,session:auth.info(req),mode:hindsight.configured?'hindsight':'local'});
     }
-    const route = path.match(/^\/api\/invoices\/(INV-\d+)\/(investigate|verify|audit|retry)$/);
+    const route = path.match(/^\/api\/invoices\/(INV-\d+)\/(investigate|verify|audit|retry|review)$/);
     const invoice = route && invoices.get(route[1]);
     if (!invoice) return send(res,404,{error:'Route not found.'});
+    if (route[2]==='review') {
+      if (req.method==='GET') return send(res,200,{review:reviews.inspect(invoice,signedIn)});
+      if (req.method!=='POST') return send(res,405,{error:'Method not allowed.'});
+      const body=await bodyOf(req);
+      const reviewer=auth.authorize(req);
+      return send(res,200,{review:reviews.decide(invoice.id,reviewer,body)});
+    }
     if (req.method === 'GET' && route[2] === 'audit') {
-      return send(res,200,{events:db.prepare('SELECT event,detail,happenedAt FROM audit WHERE invoiceId=? ORDER BY id DESC LIMIT 20').all(invoice.id)});
+      return send(res,200,{events:db.prepare('SELECT event,detail,happenedAt FROM audit WHERE invoiceId=? AND (? OR event<>\'review.decision\') ORDER BY id DESC LIMIT 20').all(invoice.id,Number(signedIn))});
     }
     if (req.method !== 'POST') return send(res,405,{error:'Method not allowed.'});
     if (route[2] === 'investigate') {
@@ -107,7 +182,7 @@ const server = createServer(async (req,res) => {
       const enhanced = investigate(invoice,eligible);
       const checks = quantityChecks(invoice,enhanced.used);
       audit(invoice.id,'investigation.complete',{mode:memory.mode, baseline:baseline.cause, enhanced:enhanced.cause, baselineAction:baseline.action, action:enhanced.action, hold:enhanced.hold, override, used:enhanced.used, firstCheck:checks[0]?.check});
-      return send(res,200,{baseline,enhanced,mode:memory.mode,records:eligible.filter(c=>enhanced.used.includes(c.caseId)),override,observations,checks});
+      return send(res,200,{review:reviews.inspect(invoice,Boolean(auth.info(req).reviewer)),lineResults:invoice.lineResults,matchStatus:invoice.matchStatus,baseline,enhanced,mode:memory.mode,records:eligible.filter(c=>enhanced.used.includes(c.caseId)),override,observations,checks});
     }
     if (route[2] === 'retry') {
       const record = db.prepare('SELECT * FROM cases WHERE invoiceId=?').get(invoice.id);
@@ -117,6 +192,7 @@ const server = createServer(async (req,res) => {
     }
     if (route[2] !== 'verify') return send(res,405,{error:'Method not allowed.'});
     const body = await bodyOf(req);
+    if (auth.enabled) auth.authorize(req);
     if (!body || typeof body !== 'object') return send(res,400,{error:'Expected an outcome and evidence reference.'});
     validateOutcome(invoice, body.outcome, body.reference);
     if (db.prepare('SELECT 1 FROM cases WHERE invoiceId=?').get(invoice.id)) return send(res,409,{error:'An outcome has already been verified for this case.'});
@@ -132,10 +208,13 @@ const server = createServer(async (req,res) => {
     await syncCase(db.prepare('SELECT * FROM cases WHERE caseId=?').get(caseId));
     return send(res,201,{record:db.prepare('SELECT * FROM cases WHERE caseId=?').get(caseId)});
   } catch(error) {
+    if (error?.code==='ERR_SQLITE_ERROR' && error.errcode===5) return send(res,503,{error:'Database busy. Reload and retry.'});
+    if (error instanceof RequestError) return send(res,error.status,{error:error.message});
+    if (error instanceof LineError) return send(res,400,{error:error.message});
     const message = error instanceof Error ? error.message : '';
     const publicError = /^(Enter a supporting|The outcome|This invoice|Request is too large)/.test(message) ? message : null;
-    if (!publicError && !(error instanceof SyntaxError)) console.error(error);
+    if (!publicError && !(error instanceof SyntaxError)) console.error('LedgerMind request failed.');
     return send(res,publicError || error instanceof SyntaxError ? 400 : 500,{error:publicError || (error instanceof SyntaxError?'Invalid JSON.':'The request could not be completed.')});
   }
 });
-server.listen(Number(process.env.PORT || 3000),process.env.HOST || '127.0.0.1',()=>console.log('LedgerMind listening on port '+server.address().port));
+server.listen(port,host,()=>console.log('LedgerMind listening on port '+server.address().port));

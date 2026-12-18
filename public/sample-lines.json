@@ -1,0 +1,74 @@
+{
+  "id": "INV-2201",
+  "vendor": "Orion Office Systems",
+  "vendorId": "orion",
+  "po": "PO-5200",
+  "due": "2026-12-30",
+  "shipment": "pending_confirmation",
+  "poLines": [
+    {
+      "lineId": "10",
+      "sku": "Laptop",
+      "ordered": 10,
+      "agreedPaise": 3000000
+    },
+    {
+      "lineId": "20",
+      "sku": "Monitor",
+      "ordered": 20,
+      "agreedPaise": 1000000
+    },
+    {
+      "lineId": "30",
+      "sku": "Keyboard",
+      "ordered": 30,
+      "agreedPaise": 150000
+    }
+  ],
+  "receipts": [
+    {
+      "lineId": "10",
+      "sku": "Laptop",
+      "receiptId": "GRN-51",
+      "received": 10
+    },
+    {
+      "lineId": "20",
+      "sku": "Monitor",
+      "receiptId": "GRN-52",
+      "received": 5
+    },
+    {
+      "lineId": "20",
+      "sku": "Monitor",
+      "receiptId": "GRN-51",
+      "received": 10
+    },
+    {
+      "lineId": "30",
+      "sku": "Keyboard",
+      "receiptId": "GRN-51",
+      "received": 30
+    }
+  ],
+  "lines": [
+    {
+      "lineId": "10",
+      "sku": "Laptop",
+      "billed": 10,
+      "billedPaise": 3000000
+    },
+    {
+      "lineId": "20",
+      "sku": "Monitor",
+      "billed": 20,
+      "billedPaise": 1000000
+    },
+    {
+      "lineId": "30",
+      "sku": "Keyboard",
+      "billed": 25,
+      "billedPaise": 150000
+    }
+  ]
+}

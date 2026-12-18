@@ -1,10 +1,15 @@
 const queue = document.querySelector('#queue');
 const detail = document.querySelector('#detail');
 const notice = document.querySelector('#notice');
-const labels = {QUANTITY_MISMATCH:'Quantity mismatch',PRICE_MISMATCH:'Price mismatch',EXCEEDS_ORDER:'Above order quantity',PARTIAL_INVOICE:'Partial invoice — review required'};
+const labels = {QUANTITY_MISMATCH:'Quantity mismatch',PRICE_MISMATCH:'Price mismatch',EXCEEDS_ORDER:'Above order quantity',PARTIAL_INVOICE:'Partial invoice — review required',
+  PARTIAL_RECEIPT:'Partial receipt — review required',EXCESS_RECEIPT:'Excess receipt — review required',INVALID_INPUT:'Missing or invalid records'};
 const names = {confirmed:'Outstanding shipment confirmed',pending_confirmation:'Shipment confirmation pending',closed:'Shipment closed'};
 const money = new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR',maximumFractionDigits:2});
-let invoices = [], activeId, currentMode;
+// Pass an exact decimal string to Intl, even at the safe-integer limit.
+const unitPrice = paise => Number.isSafeInteger(paise) ? money.format(paise+'e-2') : 'Missing';
+let invoices = [], activeId, currentMode, session={}, deciding=false;
+const reviewer=document.querySelector('#reviewer');
+const locked=()=>session.enabled && !session.reviewer;
 const comparisons = new Map();
 const verified = new Map();
 const traces = new Map();
@@ -22,18 +27,76 @@ function message(text,error=false) {notice.innerHTML = text ? '<p class="notice'
 async function request(path,options={}) {
   const response = await fetch(path,options);
   const body = await response.json();
+  if (response.status===401 && session.reviewer) {
+    session={enabled:true};
+    for (const row of invoices) if (row.review) delete row.review.history;
+    traces.clear();
+    renderSession();renderDetail();
+  }
   if (!response.ok) throw Object.assign(new Error(body.error || 'Request failed.'), {status:response.status});
   return body;
 }
-const post = (path, body) => request(path,{method:'POST',headers:{'content-type':'application/json'},body:body?JSON.stringify(body):undefined});
-function status(invoice) {return invoice.verified?'Outcome verified':invoice.flags[0]?labels[invoice.flags[0].code]:'Matched';}
+const post = (path, body) => request(path,{method:'POST',headers:{'content-type':'application/json',...(session.csrf?{'x-csrf-token':session.csrf}:{})},body:body?JSON.stringify(body):undefined});
+function renderSession() {
+  document.querySelector('#invoice-file').disabled=locked();
+  if (!session.enabled) {
+    reviewer.innerHTML='<p class="sub">Reviewer actions disabled. Start the reviewer workspace to make simulated decisions.</p>';
+  } else if (session.reviewer) {
+    reviewer.innerHTML='<strong>Reviewer · '+escape(session.reviewer)+'</strong> <button class="secondary" id="sign-out">Sign out</button>';
+  } else {
+    reviewer.innerHTML='<form method="post"><label>Reviewer ID<input name="id" autocomplete="username" required maxlength="48"></label>'
+      +'<label>Passphrase<input name="password" type="password" autocomplete="current-password" required></label>'
+      +'<button class="primary">Sign in</button></form>';
+  }
+}
+reviewer.addEventListener('submit',async event=>{
+  event.preventDefault();
+  const form=event.target, button=form.querySelector('button');
+  if (button.disabled) return;
+  button.disabled=true;
+  try {
+    await post('/api/login',Object.fromEntries(new FormData(form)));
+    const current=await request('/api/session');
+    if (!current.reviewer) throw Error('Session unavailable. Use the local Chrome URL with cookies enabled.');
+    location.reload();
+  } catch(error) {form.reset();button.disabled=false;message(error.message,true);}
+});
+reviewer.addEventListener('click',async event=>{
+  if (event.target.id!=='sign-out') return;
+  event.target.disabled=true;
+  try {await post('/api/logout',{});location.reload();}
+  catch(error) {event.target.disabled=false;message(error.message,true);}
+});
+const states={PENDING_REVIEW:'Pending review',ON_HOLD:'On hold',NEEDS_EVIDENCE:'Needs evidence',APPROVED:'Approved',REJECTED:'Rejected'};
+const actions={approve:'Approve',reject:'Reject',request_evidence:'Request evidence'};
+function reviewPanel(review) {
+  if (!review) return '';
+  const controls=session.reviewer && review.actions.length
+    ? '<form id="decision" method="post"><label>Reason for rejection or evidence request<input name="reason" maxlength="500" placeholder="Describe the issue"></label>'
+      +Object.entries(actions).map(([key,label])=>'<button type="submit" class="'+(key==='approve'?'primary':'secondary')+'" value="'+key+'" '
+       +(deciding||!review.actions.includes(key)?'disabled':'')+'>'+label+'</button>').join('')+'</form>'
+    : locked()?'<p class="sub">Sign in to investigate, review decisions and take action.</p>':'';
+  const history=review.history?.map(d=>'<li>'+escape(d.happenedAt)+' · '+escape(d.reviewer)+' · '+actions[d.action]
+    +' · '+states[d.previousState]+' → '+states[d.newState]+(d.reason?' · '+escape(d.reason):'')+'</li>').join('');
+  return '<section class="section review" aria-label="Human review"><div class="section-head"><h3>Human review</h3>'
+    +'<span class="tag '+(review.paymentHold?'warning':'')+'">'+states[review.state]+'</span></div>'
+    +'<p><strong>'+(review.match==='EXACT_MATCH'?'Exact match':'Matching exceptions')+'</strong> · '
+    +(review.simulatedEligible?'Eligible for simulated processing':'Payment blocked')+' · No money transferred</p>'
+    +'<p class="sub">'+escape(review.reason)+'</p>'+controls
+    +(session.reviewer?'<h4>Decision history</h4>'+(history?'<ol>'+history+'</ol>':'<p class="sub">No decisions recorded.</p>'):'')
+    +'</section>';
+}
+function status(invoice) {
+  if (invoice.review?.revision) return states[invoice.review.state];
+  if (invoice.lineResults) return invoice.flags.length?'Review required':'Matched';
+  return invoice.verified?'Outcome verified':invoice.flags[0]?labels[invoice.flags[0].code]:'Matched';}
 function renderQueue() {
   queue.innerHTML = invoices.map(i=>'<button class="invoice" data-id="'+i.id+'" aria-pressed="'+(activeId===i.id)+'"><strong>'+i.id+'</strong><small>'+escape(i.vendor)+'</small><span class="tag '+(i.flags.length&&!i.verified?'warning':'')+'">'+status(i)+'</span></button>').join('');
   document.querySelector('#count').textContent = invoices.length+' records';
-  document.querySelector('#summary').innerHTML = '<div class="metric"><strong>'+invoices.length+'</strong>Invoices</div><div class="metric"><strong>'+invoices.filter(i=>i.flags.length&&!i.verified).length+'</strong>Open exceptions</div>';
+  document.querySelector('#summary').innerHTML = '<div class="metric"><strong>'+invoices.length+'</strong>Invoices</div><div class="metric"><strong>'+invoices.filter(i=>i.review ? ['ON_HOLD','NEEDS_EVIDENCE'].includes(i.review.state) : i.flags.length&&!i.verified).length+'</strong>Open exceptions</div>';
 }
 function card(title, result, kind='', records=[]) {
-  return '<article class="result '+kind+'"><h3>'+title+'</h3><p><strong>'+escape(result.cause)+'</strong></p><p>'+escape(result.action)+'</p><p class="sub">'+escape(result.evidence)+'</p><p><span class="tag '+(result.hold?'warning':'')+'">'+(result.hold?'Payment on hold':'Ready for review')+'</span></p>'
+  return '<article class="result '+kind+'"><h3>'+title+'</h3><p><strong>'+escape(result.cause)+'</strong></p><p>'+escape(result.action)+'</p><p class="sub">'+escape(result.evidence)+'</p><p><span class="tag '+(result.hold?'warning':'')+'">'+(result.hold?'Payment on hold':'Exact match')+'</span></p>'
       +(records.length?'<p class="notice">Verified cases used: '+records.map(c=>escape(c.caseId)+' ('+escape(c.reference)+')').join(', ')+'</p>':'')
       +'</article>';
 }
@@ -68,15 +131,39 @@ function evidenceView(result, outcome, events) {
     +'<h4>'+source+'</h4>'+(history ? '<ul>'+history+'</ul>' : '<p class="sub">'+(result.mode==='unavailable'
       ? 'Needs verification. Only current records were available.' : 'No prior observation was returned for this investigation.')+'</p>')+'</section>';
 }
+const lineLabels = {
+  EXACT_MATCH:'Exact match', QUANTITY_MISMATCH:'Quantity mismatch', PARTIAL_INVOICE:'Partial invoice',
+  PARTIAL_RECEIPT:'Partial receipt', OVERBILLING:'Overbilling', PRICE_MISMATCH:'Price mismatch',
+  MISSING_PO_LINE:'Missing PO line', INVALID_LINE:'Check line records', MISSING_RECEIPT:'Missing receipt',
+  MISSING_INVOICE_LINE:'Not invoiced', EXCESS_RECEIPT:'Excess receipt'
+};
+function lineTable(invoice) {
+  const rows=invoice.lineResults.map(l=>{
+    const difference=BigInt(l.amountDeltaPaise ?? 0);
+    const priceNote=difference ? ' · Amount difference '+money.format(difference+'e-2') : '';
+    const repeat=l.repeatedReceiptIds.length && l.received!==null ? ' · Repeated receipt IDs counted once: '+escape(l.repeatedReceiptIds.join(', ')):'';
+    return '<tr><th scope="row">'+escape(l.sku)+' · '+escape(l.lineId)+'</th>'
+      +[l.ordered,l.received,l.previouslyInvoiced,l.billed,l.cumulativeBilled,l.remainingUninvoiced,l.outstandingDelivery]
+        .map(n=>'<td>'+escape(n ?? '—')+'</td>').join('')+'</tr>'
+      +'<tr><td colspan="8" class="line-note"><span class="tag '+(l.codes.length?'warning':'')+'">'+escape(lineLabels[l.classification])+'</span> '
+      +escape(l.explanation)+'<br>PO price '+unitPrice(l.agreedPaise)+' · Invoice price '+(l.billedPaise===null?'—':unitPrice(l.billedPaise))
+      +priceNote+repeat+'</td></tr>';
+  }).join('');
+  return '<div class="table-wrap"><table class="line-table"><thead><tr><th>Product · Line</th><th>Ordered</th><th>Received</th>'
+    +'<th>Prior bills</th><th>This bill</th><th>Total billed</th><th>Unbilled</th><th>Unreceived</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
+    +'<p class="sub">Quantities are in units. Prior bills include unapproved invoices. Unreceived units do not confirm a shipment.</p>';
+}
+
 function renderDetail() {
   const i=invoices.find(row=>row.id===activeId);
   if (!i) return;
   const result=comparisons.get(i.id), outcome=verified.get(i.id), events=traces.get(i.id) || [];
   const cells=(doc,ref,quantity,price)=>'<tr><td>'+doc+'</td><td>'+escape(ref)+'</td><td>'+quantity+'</td><td>'+price+'</td></tr>';
-  detail.innerHTML='<div class="detail-head"><div><h2>'+i.id+'</h2><p class="meta">'+escape(i.vendor)+' · '+escape(i.sku)+' · Due '+escape(i.due)+'</p></div><span class="tag '+(i.flags.length&&!i.verified?'warning':'')+'">'+status(i)+'</span></div>'
-    +'<section class="section"><div class="section-head"><h3>Three-way match</h3><span class="sub">'+escape(names[i.shipment])+'</span></div><div class="table-wrap"><table><thead><tr><th>Document</th><th>Reference</th><th>Quantity</th><th>Unit price</th></tr></thead><tbody>'
-    +cells('Purchase order',i.po,i.ordered,money.format(i.agreedPaise/100))+cells('Goods receipt','GRN-'+i.po.slice(3),i.received,'—')+cells('Supplier invoice',i.id,i.billed,money.format(i.billedPaise/100))
-    +'</tbody></table></div></section><section class="section"><div class="section-head"><h3>Memory impact</h3><button class="primary" id="investigate">Run investigation</button></div>'
+  detail.innerHTML='<div class="detail-head"><div><h2>'+i.id+'</h2><p class="meta">'+escape(i.vendor)+' · '+escape(i.lineResults ? i.po : i.sku)+' · Due '+escape(i.due)+'</p></div><span class="tag '+(i.flags.length&&!i.verified?'warning':'')+'">'+status(i)+'</span></div>'
+    +'<section class="section"><div class="section-head"><h3>Three-way match</h3><span class="sub">'+escape(names[i.shipment])+'</span></div>'
+    +(i.lineResults ? lineTable(i) : '<div class="table-wrap"><table><thead><tr><th>Document</th><th>Reference</th><th>Quantity</th><th>Unit price</th></tr></thead><tbody>'
+    +cells('Purchase order',i.po,i.ordered,unitPrice(i.agreedPaise))+cells('Goods receipt',i.po ? 'GRN-'+i.po.slice(3) : 'Missing',i.received,'—')+cells('Supplier invoice',i.id,i.billed,unitPrice(i.billedPaise))
+    +'</tbody></table></div>')+'</section>'+reviewPanel(i.review)+'<section class="section"><div class="section-head"><h3>Memory impact</h3><button class="primary" id="investigate" '+(locked()?'disabled':'')+'>Run investigation</button></div>'
     +(result ? '<div class="compare">'+card('Current records only',result.baseline)+card(result.mode==='hindsight'?'With Hindsight':result.mode==='local'?'With local demo memory':'Memory unavailable',result.enhanced,'memory',result.records)+'</div>'
       +(result.baseline.hold && result.enhanced.hold ? '<p class="notice"><strong>'+(result.baseline.action!==result.enhanced.action?'First check changed':'Same first check')+' · Payment hold unchanged</strong></p>':'')
       +(result.override?'<p class="notice">Historical partial deliveries were recalled. The current closed shipment took precedence.</p>':'')
@@ -84,7 +171,8 @@ function renderDetail() {
       :'<p class="sub">Run both investigations against the same current records and compare the suggested next action.</p>')
     +'</section>'+(result ? evidenceView(result,outcome,events) : '')
     +'<section class="section"><div class="section-head"><h3>Verify outcome</h3></div>'
-    +(i.verified?'<p class="sub">Verified outcome recorded.'+(outcome?' Case '+escape(outcome.caseId)+' · '+escape(outcome.reference)+' · Memory '+escape(outcome.sync)+'.':'')+'</p>'+(currentMode==='hindsight'?'<button class="secondary" id="retry">Check or retry memory sync</button>':'')
+    +(locked()?'<p class="sub">Sign in to verify outcomes.</p>':i.verified?'<p class="sub">Verified outcome recorded.'+(outcome?' Case '+escape(outcome.caseId)+' · '+escape(outcome.reference)+' · Memory '+escape(outcome.sync)+'.':'')+'</p>'+(currentMode==='hindsight'?'<button class="secondary" id="retry">Check or retry memory sync</button>':'')
+      :i.lineResults && i.flags.length?'<p class="notice">Manual review required. Resolve flagged lines before recording an invoice-wide outcome.</p>'
       :i.flags.some(f=>f.code==='PARTIAL_INVOICE')?'<p class="notice">Manual review required. Check prior invoices and billing terms before recording an outcome.</p>'
       :i.flags.length?'<form id="verify"><label>Verified cause<select name="outcome" required>'
         +(i.shipment==='confirmed'&&i.flags.some(f=>f.code==='QUANTITY_MISMATCH')?'<option value="partial_delivery">Partial delivery confirmed</option>':'')
@@ -115,18 +203,55 @@ detail.addEventListener('click',async event=>{
   if (!['investigate','retry'].includes(event.target.id)) return;
   const id=activeId, button=event.target;button.disabled=true;message('');
   try {
-    if(button.id==='investigate') comparisons.set(id,await post('/api/invoices/'+id+'/investigate'));
+    if(button.id==='investigate') {
+      const result=await post('/api/invoices/'+id+'/investigate');
+      comparisons.set(id,result);
+      if (result.review) invoices.find(i=>i.id===id).review=result.review;
+      renderQueue();
+    }
     else {const {record}=await post('/api/invoices/'+id+'/retry');updateVerification(id,record);message('Memory sync status: '+record.sync+'.');}
     await refreshTrace(id);renderDetail();
   }catch(error){message(error.message,true);button.disabled=false;}
 });
+// Enter while editing a reason must never trigger the first submit button (Approve).
+detail.addEventListener('keydown',event=>{
+  if (event.key==='Enter' && event.target.name==='reason') event.preventDefault();
+});
 detail.addEventListener('submit',async event=>{
+  if (event.target.id==='decision') {
+    event.preventDefault();
+    if (deciding || !event.submitter) return;
+    const invoice=invoices.find(row=>row.id===activeId);
+    const form=event.target,action=event.submitter.value;
+    const reason=form.elements.reason.value.trim();
+    if (action==='approve' && reason) {message('Clear the reason before approving, or select Reject or Request evidence.',true);notice.scrollIntoView({block:'nearest'});return;}
+    if (action!=='approve' && !reason) {message('Enter a reason before rejecting or requesting evidence.',true);notice.scrollIntoView({block:'nearest'});return;}
+    deciding=true;
+    form.querySelectorAll('button').forEach(button=>button.disabled=true);
+    const path='/api/invoices/'+invoice.id+'/review';
+    try {
+      const result=await post(path,{action,version:invoice.review.version,reason:action==='approve'?'':reason});
+      invoice.review=result.review;
+      message(invoice.id+' · '+states[invoice.review.state]+'. No money transferred.');
+      await refreshTrace(invoice.id);
+    } catch(error) {
+      message(error.message,true);
+      if (error.status===409) {
+        try {invoice.review=(await request(path)).review;} catch {message('Reload to check the current review.',true);}
+      }
+    } finally {
+      deciding=false;renderQueue();renderDetail();
+      notice.scrollIntoView({block:'nearest'});
+    }
+    return;
+  }
   if(event.target.id!=='verify')return;
   event.preventDefault();
   const id=activeId, button=event.target.querySelector('button');button.disabled=true;message('');
   try {
     const {record}=await post('/api/invoices/'+id+'/verify',Object.fromEntries(new FormData(event.target)));
     updateVerification(id,record);
+    invoices.find(i=>i.id===id).review=(await request('/api/invoices/'+id+'/review')).review;
     message(record.sync==='pending'?'Outcome recorded. Hindsight sync is pending.':'Outcome recorded. Memory status: '+record.sync+'.');
     await refreshTrace(id);renderQueue();renderDetail();
   }catch(error){message(error.message,true);button.disabled=false;}
@@ -155,7 +280,8 @@ document.querySelector('#invoice-file').addEventListener('change',async event=>{
   finally {input.value='';}
 });
 try {
-  ({invoices,mode:currentMode}=await request('/api/invoices'));
+  ({invoices,mode:currentMode,session={}}=await request('/api/invoices'));
+  renderSession();
   for(const i of invoices) if(i.verification) verified.set(i.id,i.verification);
   activeId=invoices[0]?.id;
   document.querySelector('#mode').textContent=currentMode==='hindsight'?'Hindsight configured':'Local demo mode';

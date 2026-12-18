@@ -6,10 +6,54 @@ import {createServer} from 'node:http';
 import {fixtures, investigate, validate, validateOutcome, assessMemory, quantityChecks} from '../ledger.mjs';
 
 test('three-way matching uses current quantity and integer unit prices', () => {
-  assert.deepEqual(validate(fixtures[0]),[{code:'QUANTITY_MISMATCH',expected:80,actual:100}]);
+  assert.deepEqual(validate(fixtures[0]),[
+    {code:'QUANTITY_MISMATCH',expected:80,actual:100},
+    {code:'PARTIAL_RECEIPT',expected:100,actual:80}
+  ]);
   assert.equal(validate(fixtures[3])[0].code,'PRICE_MISMATCH');
   assert.deepEqual(validate(fixtures[4]),[]);
   assert.throws(()=>validateOutcome(fixtures[1],'partial_delivery','SHIP-2217'),/conflicts/);
+});
+
+const precedent = [{caseId:'CASE-1041',outcome:'partial_delivery'}];
+for (const [name,ordered,received,billed,priceDelta,codes,cause] of [
+  ['exact match',100,100,100,0,[], 'Matching documents'],
+  ['above receipt',100,80,100,0,['QUANTITY_MISMATCH','PARTIAL_RECEIPT'],'Partial delivery confirmed'],
+  ['above order',100,100,120,0,['EXCEEDS_ORDER','QUANTITY_MISMATCH'],'Billed above order — review required'],
+  ['partial receipt',100,80,80,0,['PARTIAL_RECEIPT'],'Partial receipt — review required'],
+  ['one paise difference',100,100,100,1,['PRICE_MISMATCH'],'Invoice differs from purchase order'],
+  ['partial invoice and receipt',100,80,60,0,['PARTIAL_INVOICE','PARTIAL_RECEIPT'],'Partial invoice — review required'],
+  ['excess receipt',100,110,100,0,['PARTIAL_INVOICE','EXCESS_RECEIPT'],'Partial invoice — review required'],
+  ['combined exceptions',100,80,120,1,['EXCEEDS_ORDER','PRICE_MISMATCH','QUANTITY_MISMATCH','PARTIAL_RECEIPT'],'Billed above order — review required']
+]) {
+  test('matching: '+name,()=>{
+    const invoice={...fixtures[0],ordered,received,billed,billedPaise:fixtures[0].agreedPaise+priceDelta};
+    assert.deepEqual(validate(invoice).map(f=>f.code),codes);
+    const result=investigate(invoice);
+    assert.equal(result.cause,cause);
+    assert.equal(result.hold,codes.length>0);
+    assert.deepEqual(investigate(invoice,precedent),result);
+    assert.equal(quantityChecks(invoice).length>0,result.hold);
+  });
+}
+
+test('matching: missing or invalid records cannot produce an exact match or use history',()=>{
+  for (const invoice of [null, undefined, {}, {...fixtures[4],po:null}, {...fixtures[4],received:undefined},
+    {...fixtures[4],agreedPaise:undefined,billedPaise:undefined}, {...fixtures[4],ordered:-1,received:-1,billed:-1}]) {
+    assert.equal(validate(invoice)[0].code,'INVALID_INPUT');
+    const result=investigate(invoice,precedent);
+    assert.equal(result.hold,true);
+    assert.deepEqual(result.used,[]);
+    assert.match(result.evidence,/Missing or invalid/);
+    assert.equal(quantityChecks(invoice)[0].finding,'Needs verification');
+    assert.throws(()=>validateOutcome(invoice,'receipt_error','GRN-2217'),/missing or invalid/);
+  }
+});
+
+test('matching: evidence distinguishes adjacent safe integer prices',()=>{
+  const invoice={...fixtures[4],agreedPaise:Number.MAX_SAFE_INTEGER-1,billedPaise:Number.MAX_SAFE_INTEGER};
+  assert.equal(investigate(invoice).hold,true);
+  assert.match(quantityChecks(invoice)[0].record,/90071992547409\.90.*90071992547409\.91/);
 });
 
 test('verified history changes investigation order and never clears a hold', () => {
@@ -56,7 +100,7 @@ test('current evidence stays independent of the order suggested by history',()=>
 });
 
 async function startApp(t, options) {
-  const child = spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:'0',HOST:'127.0.0.1',LEDGER_DB:':memory:',HINDSIGHT_API_KEY:'',...options}});
+  const child = spawn(process.execPath,['server.mjs'],{env:{...process.env,LEDGER_REVIEWER_ID:'',LEDGER_REVIEWER_HASH:'',NODE_ENV:'development',PORT:'0',HOST:'127.0.0.1',LEDGER_DB:':memory:',HINDSIGHT_API_KEY:'',...options}});
   t.after(()=>child.kill());
   const [chunk] = await once(child.stdout,'data');
   const port = /port (\d+)/.exec(chunk.toString())[1];
@@ -67,6 +111,55 @@ async function startApp(t, options) {
     return {status:response.status,data:await response.json()};
   };
 }
+
+test('matching: invalid imports return 400 without storing records and unknown IDs return 404',async t=>{
+  const request=await startApp(t,{});
+  const invoice={...fixtures[4],id:'INV-9100'};
+  for (const key of ['ordered','received','billed','agreedPaise','billedPaise']) {
+    for (const value of [undefined,null,-1,0.1,'25',Number.MAX_SAFE_INTEGER+1]) {
+      const result=await request('/api/invoices',{...invoice,[key]:value});
+      assert.equal(result.status,400);
+      assert.ok(result.data.error.includes(key));
+    }
+  }
+  for (const invalid of [null,{},...['id','po','vendor','vendorId','sku','shipment','due'].map(key=>({...invoice,[key]:undefined}))]) {
+    assert.equal((await request('/api/invoices',invalid)).status,400);
+  }
+  assert.equal((await request('/api/invoices/INV-9100/investigate',{})).status,404);
+  assert.equal((await request('/api/invoices')).data.invoices.length,fixtures.length);
+});
+
+test('matching: partial receipt stays held after recall and duplicate intake preserves the original',async t=>{
+  const request=await startApp(t,{});
+  const path='/api/invoices/INV-9080/';
+  const input={...fixtures[0],id:'INV-9080',billed:80,shipment:'pending_confirmation'};
+  const imported=await request('/api/invoices',input);
+  assert.equal(imported.status,201);
+  assert.deepEqual(imported.data.invoice.flags,[{code:'PARTIAL_RECEIPT',expected:100,actual:80}]);
+  assert.equal((await request('/api/invoices',{...input,received:100,billed:100})).status,409);
+  const events=(await request(path+'audit')).data.events;
+  assert.deepEqual(events.map(e=>e.event),['intake.duplicate','intake.imported']);
+  assert.deepEqual(JSON.parse(events[1].detail).flags,['PARTIAL_RECEIPT']);
+  assert.equal((await request('/api/invoices/INV-1041/verify',{outcome:'partial_delivery',reference:'SHIP-2180'})).status,201);
+  const {data}=await request(path+'investigate',{});
+  assert.equal(data.observations[0].caseId,'CASE-1041');
+  assert.equal(data.baseline.hold,true);
+  assert.deepEqual(data.enhanced,data.baseline);
+  assert.deepEqual(data.enhanced.used,[]);
+  assert.match(data.checks[0].record,/80 received.*100 ordered/);
+  assert.equal(data.checks[0].finding,'20 units below order');
+});
+
+test('matching: demo invoices retain their existing recommendations and payment holds',async t=>{
+  const request=await startApp(t,{});
+  for (const [id,cause] of [['1041','Partial delivery confirmed'],['1082','Insufficient evidence'],['1120','Unresolved quantity discrepancy']]) {
+    const {status,data}=await request('/api/invoices/INV-'+id+'/investigate',{});
+    assert.equal(status,200);
+    assert.equal(data.baseline.cause,cause);
+    assert.equal(data.baseline.hold,true);
+    assert.deepEqual(data.enhanced,data.baseline);
+  }
+});
 
 test('25 received and 20 billed routes to manual review even with split-delivery history',async t=>{
   const invoice={...fixtures[4],id:'INV-2520',received:25,billed:20};
