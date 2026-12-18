@@ -40,3 +40,77 @@
 .receipt label {display:grid;gap:6px;font-size:13px}
 .receipt input,.receipt select {padding:8px;border:1px solid #9eafbb;border-radius:6px;max-width:100%}
 .receipt input[type=checkbox] {width:auto;justify-self:start}
+
+/* Judge workspace */
+:root{--ink:#152940;--muted:#52647a;--line:#dae2ec;--bg:#f4f7fb;--green:#05634e;--light:#e3f6ef;--amber:#854609;--amber-bg:#fff2dc;font-size:14px}
+.top{padding:12px 3%;height:auto;min-height:70px;flex-wrap:wrap}
+.mark{background:#122c45;color:#67ebc3;border-radius:10px}
+.identity strong{font-size:20px}
+.session,#reviewer,.intro,.facts{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+#reviewer{padding:0;border:none;margin:0;font-size:13px}
+#reviewer label{min-width:110px}
+.shell{display:grid;grid-template-columns:184px minmax(0,1fr);max-width:1700px;margin:auto}
+nav{position:sticky;top:0;align-self:start;padding:28px 10px;display:grid;gap:6px}
+nav a{display:flex;align-items:center;gap:10px;text-decoration:none;font-weight:600;color:#405671;border-radius:8px;padding:11px}
+nav a:hover,nav a:focus,body:not(:has(:target)) nav a:first-child,body:target nav a:first-child{background:#142e48;color:white}
+main{width:100%;padding:24px 24px 64px 10px;max-width:none;min-width:0}
+.intro{justify-content:space-between;margin-bottom:16px}
+.intro h1{font-size:26px;margin:0;letter-spacing:-.035em}
+.summary{display:grid;grid-template-columns:repeat(4,1fr);margin-bottom:18px;gap:14px}
+.metric,.panel{border-radius:12px;box-shadow:0 2px 4px #15294005}
+.metric{min-width:0;font-weight:600;font-size:13px;border-left:4px solid #7189a4}
+.metric:nth-child(2){border-left-color:#4276bc}
+.metric:nth-child(3){border-left-color:#e9a137}
+.metric:nth-child(4){border-left-color:#109476}
+.metric strong{font-size:27px;margin-top:4px}
+.workspace{grid-template-columns:260px minmax(0,1fr);gap:16px}
+.queue,.detail{min-width:0}
+.queue>input,.queue>select{width:100%;margin-bottom:7px}
+.invoice{padding:10px;overflow-wrap:anywhere;border-bottom-color:var(--line)}
+.invoice strong span{float:right;font-size:12px;color:var(--green)}
+.invoice small{margin:3px 0;font-size:12px}
+.invoice[aria-pressed=true]{background:#eff6ff;border-color:#93b8db;box-shadow:inset 3px 0 #285f93}
+.facts{display:grid;grid-template-columns:repeat(4,1fr);font-size:12px;color:var(--muted);margin:16px 0;gap:6px}
+.facts b{display:block;color:var(--ink);font-size:13px}
+.brief,.steps{background:var(--amber-bg);color:#713b07;padding:10px 12px;border-radius:8px;margin:10px 0}
+.ok,.steps{background:var(--light);color:var(--green)}
+.detail{overflow-wrap:anywhere;align-self:start}
+.detail:focus{outline:none}
+.detail .section{margin-top:14px;padding-top:14px}
+.detail .review{background:#f7f9fc}
+.primary{background:#106454}
+.primary:hover{background:#064636}
+button:disabled{cursor:not-allowed;opacity:.65}
+.events li{border-left:2px solid #b7c9dc;padding:6px 12px;list-style:disc;color:var(--ink);font-weight:600}
+.events details{margin:2px 0;font-size:12px}
+.events time{color:var(--muted);margin-right:12px;font-weight:400}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-weight:400}
+.table-wrap{max-width:100%}
+.line-table th{white-space:normal}
+:focus-visible{outline:3px solid #2064bb;outline-offset:2px}
+@media(max-width:1150px){
+.shell{display:block}nav{display:flex;flex-wrap:wrap;position:static;padding:8px 16px;gap:2px}nav a{font-size:13px;padding:8px}
+main{padding:10px 18px 40px}.workspace{grid-template-columns:232px minmax(0,1fr)}
+}
+@media(max-width:850px){
+.workspace{display:block}.queue{margin-bottom:14px}
+#queue{display:flex!important;overflow-x:auto;scroll-snap-type:x proximity}
+.invoice{flex:0 0 195px;scroll-snap-align:start}
+.queue>input,.queue>select{width:49%;font-size:13px}
+.import{display:flex;flex-wrap:wrap;font-size:12px;align-items:center}
+.facts,.summary{grid-template-columns:1fr 1fr}.summary{gap:8px;margin-bottom:10px}
+.metric{padding:6px 10px}.metric strong{font-size:21px}
+.top,.session{gap:8px}.session{width:100%;justify-content:space-between}
+#reviewer{gap:6px}#reviewer form{display:grid;grid-template-columns:1fr 1fr}
+#reviewer label{min-width:0}.intro{gap:2px}.intro h1{font-size:23px}
+nav{display:grid;grid-template-columns:repeat(3,1fr);padding:6px}
+nav a{padding:7px 4px;justify-content:center;font-size:12px}
+nav svg{display:none}main{padding:10px}.compare{grid-template-columns:1fr}
+.receipt label,.receipt input,.review label{min-width:0;width:100%}
+}
+@media(max-width:550px){
+.balances{table-layout:fixed;font-size:12px}
+.balances th,.balances td{white-space:normal;padding:6px 2px;font-size:11px;text-align:center}
+.balances th:first-child{width:14%}
+.balances th:nth-child(2){width:18%}
+}

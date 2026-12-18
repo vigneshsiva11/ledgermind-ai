@@ -90,22 +90,50 @@ function status(invoice) {
   if (invoice.review?.revision || invoice.review?.resolution?.items.length) return states[invoice.review.state];
   if (invoice.lineResults) return invoice.flags.length?'Review required':'Matched';
   return invoice.verified?'Outcome verified':invoice.flags[0]?labels[invoice.flags[0].code]:'Matched';}
-function renderQueue() {
-  queue.innerHTML = invoices.map(i=>'<button class="invoice" data-id="'+i.id+'" aria-pressed="'+(activeId===i.id)+'"><strong>'+i.id+'</strong><small>'+escape(i.vendor)+'</small><span class="tag '+(i.flags.length&&!i.verified?'warning':'')+'">'+status(i)+'</span></button>').join('');
-  document.querySelector('#count').textContent = invoices.length+' records';
-  document.querySelector('#summary').innerHTML = '<div class="metric"><strong>'+invoices.length+'</strong>Invoices</div><div class="metric"><strong>'+invoices.filter(i=>i.review ? ['ON_HOLD','NEEDS_EVIDENCE'].includes(i.review.state) : i.flags.length&&!i.verified).length+'</strong>Open exceptions</div>';
+const search=document.querySelector('#search'), filter=document.querySelector('#filter');
+search.addEventListener('input',renderQueue);
+filter.addEventListener('change',renderQueue);
+function renderQueue(){
+  const rows=invoices.filter(i=>(!filter.value||i.review?.state===filter.value)&&
+    [i.vendor,i.id,i.po].join(' ').toLowerCase().includes((search.value||'').trim().toLowerCase()));
+  document.querySelector('#count').textContent=rows.length+' / '+invoices.length;
+  queue.innerHTML=rows.map(i=>'<button class="invoice" data-id="'+i.id+'" aria-pressed="'+(activeId===i.id)+'"><strong>'+i.id+'<span>View →</span></strong><small>'+escape(i.vendor)+' · '+escape(i.po)+'</small>'
+    +'<small>'+(i.review?.match==='EXACT_MATCH'?'Exact match':'Mismatch')+' · '+(i.review?.paymentHold?'Payment held':'Eligible')+'</small>'
+    +'<span class="tag '+(i.review?.paymentHold?'warning':'')+'">'+escape(states[i.review?.state]||status(i))+'</span></button>').join('')||'<p class="sub">No invoices found. Clear the filters or import a record.</p>';
+  const count=state=>invoices.filter(i=>i.review?.state===state).length;
+  document.querySelector('#summary').innerHTML=[['Total invoices',invoices.length],['Pending review',count('PENDING_REVIEW')],
+    ['On hold',count('ON_HOLD')+count('NEEDS_EVIDENCE')],['Approved',count('APPROVED')]]
+    .map(([label,n])=>'<div class="metric">'+label+'<strong>'+n+'</strong></div>').join('');
 }
+function overview(i){
+  const r=i.review;
+  if(!r)return '';
+  const exact=r.match==='EXACT_MATCH';
+  const rows=i.lineResults||[i];
+  const units=rows.map(l=>{
+    const balance=r.resolution?.balances.find(b=>b.lineId===(l.lineId||i.sku));
+    const effective=balance?balance.effective:l.received;
+    return '<tr><th scope="row">'+escape(l.lineId||i.sku)+'</th>'+[l.ordered,l.received,effective==null?null:effective-l.received,effective,l.billed].map(n=>'<td>'+(n??'—')+'</td>').join('')+'</tr>';
+  }).join('');
+  const gap=i.billed-(r.resolution?.balances[0]?.effective??i.received);
+  const issue=exact?'Quantities and prices match.':i.lineResults?'Check the flagged lines individually.':gap>0?gap+' units have not been confirmed as received.':status({...i,review:null,verified:false})+'.';
+  const next=locked()?'Sign in for review.':!r.actions.length?r.reason:exact && r.actions.includes('approve')?'Review the match before approving.':i.shipment==='closed'?'Check corrected records with the vendor.':r.state==='NEEDS_EVIDENCE'?'Check the receipt evidence below.':comparisons.get(i.id)?.enhanced.action||'Run the investigation to choose the first check.';
+  return '<div class="facts"><span>Match <b>'+(exact?'Exact':'Exception')+'</b></span><span>Review <b>'+states[r.state]+'</b></span><span>Simulation <b>'+(r.simulatedEligible?'Eligible':'Blocked')+'</b></span><span>Execution <b>'+r.execution+'</b></span></div>'
+    +'<p class="brief '+(exact?'ok':'')+'"><strong>'+escape(issue)+'</strong> '+escape(next)+'</p><div class="table-wrap"><table class="balances"><thead><tr><th>Line</th><th>Ordered</th><th>Original</th><th>Verified +</th><th>Effective</th><th>Invoiced</th></tr></thead><tbody>'+units+'</tbody></table></div>';
+}
+const shortId=id=>escape(id?.startsWith('RES-')?id.slice(0,12)+'…':id);
 function card(title, result, kind='', records=[]) {
   return '<article class="result '+kind+'"><h3>'+title+'</h3><p><strong>'+escape(result.cause)+'</strong></p><p>'+escape(result.action)+'</p><p class="sub">'+escape(result.evidence)+'</p><p><span class="tag '+(result.hold?'warning':'')+'">'+(result.hold?'Payment on hold':'Exact match')+'</span></p>'
-      +(records.length?'<p class="notice">Verified cases used: '+records.map(c=>escape(c.caseId)+' ('+escape(c.reference)+')').join(', ')+'</p>':'')
+      +(records.length?'<p class="notice">Verified cases used: '+records.map(c=>shortId(c.caseId)+' ('+escape(c.reference)+')').join(', ')+'</p>':'')
       +'</article>';
 }
+const syncLabel=s=>({local:'LOCAL · Stored here',pending:'PENDING SYNC · Retry available',synced:'SYNCED · Saved in Hindsight',failed:'FAILED · Retry required'}[s]||'Unknown');
 function evidenceView(result, outcome, events) {
   const latest = events.find(e=>e.event==='investigation.complete');
   const heading = '<div class="section-head"><h3 id="evidence-title">Investigation Evidence</h3>'
     +(latest ? '<a href="#decision-trace">Decision trace · '+escape(latest.happenedAt.slice(11,19))+' UTC</a>' : '')+'</div>';
   const verifiedCase = outcome?.unverified ? '<p>Unverified local observation · '+escape(outcome.caseId)+'</p>' : outcome ? '<p class="case-ref">Verified case · '+escape(outcome.caseId)
-    +' · '+escape(outcome.reference)+' · Memory '+escape(outcome.sync)+'</p>' : '';
+    +' · '+escape(outcome.reference)+' · Memory '+syncLabel(outcome.sync)+'</p>' : '';
   const rows = result.checks.map((c,index)=>{
     const pending = !c.finding || !c.record || c.finding.startsWith('Insufficient evidence') || c.finding==='Needs verification';
     return '<tr><th scope="row"><span class="step">'+(index+1)+'</span>'+escape(c.cause)
@@ -121,12 +149,12 @@ function evidenceView(result, outcome, events) {
     const reason = used ? 'Moved the shipment check ahead of receipt reconciliation. Current shipment confirmation is still pending.'
       : o.status==='Contradicted by current records' ? 'Excluded. The current shipment is closed, so this earlier split delivery cannot establish an outstanding shipment.'
       : o.status==='Expired' ? 'Excluded because the observation expired.' : 'This observation did not change the recommendation.';
-    return '<li><strong>Observation · '+escape(o.caseId)+' ('+escape(o.reference)+')</strong> · '+escape(o.label)
+    return '<li><strong>Observation · '+shortId(o.caseId)+' ('+escape(o.reference)+')</strong> · '+escape(o.label)
       +' · '+escape(o.status)+' · Expiry '+escape(String(o.expiresAt??'Unknown').slice(0,10))+' UTC<p>'+reason+'</p>'
-      +(o.trust?'<p><strong>'+escape(o.trust)+' · '+(used?'Changed first check':'Did not influence recommendation')+'</strong> · '+escape(o.retrieved)
-        +' · '+escape(o.reason)+'</p><small>'+escape(o.invoiceId)+' · '+escape(o.po)+' · '+escape(o.lines.join(', '))
+      +(o.trust?'<p><strong class="tag '+(o.trust==='VERIFIED'?'':'warning')+'">'+escape(o.trust)+' · '+(used?'Changed first check':'Did not influence recommendation')+'</strong> · '+escape(o.retrieved)
+        +' · '+escape(o.reason.replace(/RES-[a-f0-9-]{30,}/gi,id=>id.slice(0,12)+'…'))+'</p><small>'+escape(o.invoiceId)+' · '+escape(o.po)+' · '+escape(o.lines.join(', '))
         +' · '+escape(o.decision || 'No reviewer decision')+' · Verified at '+escape(o.decision?o.verifiedAt:'unknown')
-        +' · Created '+escape(o.createdAt)+' · v'+o.version+' · Sync '+escape(o.sync)+'</small>':'')+'</li>';
+        +' · Created '+escape(o.createdAt)+' · v'+o.version+' · Sync '+syncLabel(o.sync)+'</small>':'')+'</li>';
   }).join('');
   return '<section class="section evidence" aria-labelledby="evidence-title">'+heading
     +'<h4>Current evidence</h4>'+verifiedCase
@@ -160,11 +188,11 @@ function lineTable(invoice) {
 
 function resolutionPanel(i){
   const r=i.review, data=r?.resolution;
-  if(!session.reviewer || !data)return '';
+  if(!session.reviewer || !data)return '<section id="receipts" class="section"><h3>Evidence resolution</h3>Sign in as a reviewer to inspect receipts.</section>';
   const open=['ON_HOLD','NEEDS_EVIDENCE'].includes(r.state) && i.shipment!=='closed';
   const options=data.balances.filter(l=>l.effective<l.ordered).map(l=>'<option>'+escape(l.lineId)+'</option>').join('');
   const memory=data.memory;
-  return '<section class="section resolution"><h3>Evidence Resolution</h3>'
+  return '<section id="receipts" class="section resolution"><h3>Evidence Resolution</h3><p class="steps">1 Submit receipt　 2 Verify or reject　 3 Recalculate automatically　 4 Review for approval</p>'
     +'<p class="sub">Original records above remain unchanged. Verification is a reviewer attestation, not proof of authenticity. Only verified additional receipts count.</p>'
     +data.balances.map(l=>'<p>Line '+escape(l.lineId)+' · Original received '+(l.original??'unknown')+' · Effective received '+(l.effective??'unknown')+' / '+l.ordered+'</p>').join('')
     +data.items.map(e=>'<article><strong>'+escape(e.reference)+' · '+e.status+'</strong><p>'+escape(e.lineId)+' · '+e.quantity+' units · '+escape(e.description)+'</p>'
@@ -176,7 +204,7 @@ function resolutionPanel(i){
     +(open && options?'<form class="receipt"><label>PO line<select name="lineId">'+options+'</select></label><label>Additional units<input name="quantity" type="number" min="1" required></label>'
       +'<label>Receipt reference<input name="reference" placeholder="GRN-9001" required></label><label>Receipt description<input name="description" maxlength="500" required></label><button class="primary" value="submit">Submit evidence</button></form>'
       :'<p class="sub">New receipts require an open shortage and a shipment that is not closed.</p>')
-    +(memory?'<p>Resolution memory · '+escape(memory.document)+' · '+memory.sync+'</p>'+(memory.sync!=='synced' && currentMode==='hindsight'?'<form class="receipt"><button class="secondary" value="sync">Retry resolution sync</button></form>':''):'')
+    +(memory?'<p>Resolution memory · '+escape(memory.document.slice(0,12))+'… · '+syncLabel(memory.sync)+'</p>'+(memory.sync!=='synced' && currentMode==='hindsight'?'<form class="receipt"><button class="secondary" value="sync">Retry resolution sync</button></form>':''):'')
     +'</section>';
 }
 function renderDetail() {
@@ -184,17 +212,17 @@ function renderDetail() {
   if (!i) return;
   const result=comparisons.get(i.id), outcome=verified.get(i.id), events=traces.get(i.id) || [];
   const cells=(doc,ref,quantity,price)=>'<tr><td>'+doc+'</td><td>'+escape(ref)+'</td><td>'+quantity+'</td><td>'+price+'</td></tr>';
-  detail.innerHTML='<div class="detail-head"><div><h2>'+i.id+'</h2><p class="meta">'+escape(i.vendor)+' · '+escape(i.lineResults ? i.po : i.sku)+' · Due '+escape(i.due)+'</p></div><span class="tag '+(i.flags.length&&!i.verified?'warning':'')+'">'+status(i)+'</span></div>'
-    +'<section class="section"><div class="section-head"><h3>Three-way match</h3><span class="sub">'+escape(names[i.shipment])+'</span></div>'
+  detail.innerHTML='<div class="detail-head"><div><h2>'+i.id+'</h2><p class="meta">'+escape(i.vendor)+' · '+escape(i.lineResults ? i.po : i.sku)+' · Due '+escape(i.due)+'</p></div><span class="tag '+(i.flags.length&&!i.verified?'warning':'')+'">'+status(i)+'</span></div>'+overview(i)
+    +'<details class="section" '+(i.lineResults?'open':'')+'><summary>Original documents</summary><div class="section-head"><h3>Three-way match</h3><span class="sub">'+escape(names[i.shipment])+'</span></div>'
     +(i.lineResults ? lineTable(i) : '<div class="table-wrap"><table><thead><tr><th>Document</th><th>Reference</th><th>Quantity</th><th>Unit price</th></tr></thead><tbody>'
     +cells('Purchase order',i.po,i.ordered,unitPrice(i.agreedPaise))+cells('Goods receipt',i.po ? 'GRN-'+i.po.slice(3) : 'Missing',i.received,'—')+cells('Supplier invoice',i.id,i.billed,unitPrice(i.billedPaise))
-    +'</tbody></table></div>')+'</section>'+reviewPanel(i.review)+resolutionPanel(i)+'<section class="section"><div class="section-head"><h3>Memory impact</h3><button class="primary" id="investigate" '+(locked()?'disabled':'')+'>Run investigation</button></div>'
+    +'</tbody></table></div>')+'</details><section id="investigations" class="section"><div class="section-head"><h3>Investigation</h3><button class="primary" id="investigate" '+(locked()?'disabled':'')+'>Run investigation</button></div>'
     +(result ? '<div class="compare">'+card('Current records only',result.baseline)+card(result.mode==='hindsight'?'With Hindsight':result.mode==='local'?'With local demo memory':'Memory unavailable',result.enhanced,'memory',result.records)+'</div>'
       +(result.baseline.hold && result.enhanced.hold ? '<p class="notice"><strong>'+(result.baseline.action!==result.enhanced.action?'First check changed':'Same first check')+' · Payment hold unchanged</strong></p>':'')
       +(result.override?'<p class="notice">Historical partial deliveries were recalled. The current closed shipment took precedence.</p>':'')
       +(result.mode==='unavailable'?'<p class="notice error">Live recall failed. Only current records were used.</p>':'')
       :'<p class="sub">Run both investigations against the same current records and compare the suggested next action.</p>')
-    +'</section>'+(result ? evidenceView(result,outcome,events) : '')
+    +'</section><div id="memory">'+(result ? evidenceView(result,outcome,events) : '<p class="sub">Memory insights will appear after investigation.</p>')+'</div>'+reviewPanel(i.review)+resolutionPanel(i)
     +'<section class="section"><div class="section-head"><h3>Verify outcome</h3></div>'
     +(locked()?'<p class="sub">Sign in to verify outcomes.</p>':outcome?.unverified?'<p>Unverified observation. Reviewer provenance is missing.</p>':i.verified?'<p class="sub">Verified outcome recorded.'+(outcome?' Case '+escape(outcome.caseId)+' · '+escape(outcome.reference)+' · Memory '+escape(outcome.sync)+'.':'')+'</p>'+(currentMode==='hindsight'?'<button class="secondary" id="retry">Check or retry memory sync</button>':'')
       :i.review?.resolution?.items.length?'<p>Resolution memory follows authorized approval.</p>':i.lineResults && i.flags.length?'<p class="notice">Manual review required. Resolve flagged lines before recording an invoice-wide outcome.</p>'
@@ -203,16 +231,25 @@ function renderDetail() {
         +(i.shipment==='confirmed'&&i.flags.some(f=>f.code==='QUANTITY_MISMATCH')?'<option value="partial_delivery">Partial delivery confirmed</option>':'')
         +(i.shipment==='closed'?'<option value="billing_error">Invoice discrepancy confirmed</option>':'')
         +'<option value="receipt_error">Goods receipt correction confirmed</option></select></label><label>Evidence reference<input name="reference" placeholder="e.g. SHIP-2180" minlength="5" maxlength="80" required></label><button class="secondary">Record verified outcome</button></form>':'<p class="sub">An outcome is only required for exceptions.</p>')
-    +'</section><details id="decision-trace" '+(events.length?'open':'')+'><summary>Decision trace</summary><ul class="events">'+traceItems(events)+'</ul></details>';
+    +'</section><details id="decision-trace" '+(events.length?'open':'')+'><summary>Audit history · Decision trace</summary><ul class="events">'+traceItems(events)+'</ul></details>';
 }
 function traceItems(events) {
-  return events.map(e=>'<li>'+escape(e.event)+' · '+escape(e.happenedAt)+' · '+escape(e.detail)+'</li>').join('');
+  if(!events.length)return '<li>No activity recorded yet.</li>';
+  return [...events].reverse().map(e=>{
+    let d={};try{d=JSON.parse(e.detail)||{};}catch{}
+    const title={'receipt.SUBMITTED':'Receipt submitted','receipt.VERIFIED':'Receipt verified','receipt.REJECTED':'Receipt rejected',
+      'receipt.reconciled':'Matching recalculated','review.decision':{approve:'Invoice approved for simulation',request_evidence:'Evidence requested',reject:'Invoice rejected'}[d.action],
+      'receipt.sync':'Memory sync updated','receipt.queued':'Resolution saved','memory.sync':'Outcome sync updated',
+      'investigation.complete':'Investigation completed','intake.imported':'Invoice imported','intake.duplicate':'Duplicate blocked','outcome.verified':'Outcome recorded'}[e.event];
+    return '<li><time>'+escape(new Date(e.happenedAt).toLocaleString())+'</time> '+escape(title||e.event)
+      +'<details><summary>Technical details</summary><pre>'+escape(e.detail)+'</pre></details></li>';
+  }).join('');
 }
 async function refreshTrace(id) {
   const data=await request('/api/invoices/'+id+'/audit');
   traces.set(id,data.events);
   if(id===activeId) {
-    const panel=detail.querySelector('details');
+    const panel=detail.querySelector('#decision-trace');
     panel.querySelector('.events').innerHTML=traceItems(data.events);
     panel.open=data.events.length>0;
   }
@@ -220,13 +257,13 @@ async function refreshTrace(id) {
 queue.addEventListener('click',async event=>{
   const btn=event.target.closest('button[data-id]');
   if (!btn) return;
-  activeId=btn.dataset.id; message(''); renderQueue(); renderDetail();
+  activeId=btn.dataset.id; message(''); renderQueue(); renderDetail();detail.focus();detail.scrollIntoView({block:'start'});
   try{await refreshTrace(activeId);}catch(error){message(error.message,true);}
 });
 detail.addEventListener('click',async event=>{
-  if(event.target.closest('a[href="#decision-trace"]')) detail.querySelector('details').open=true;
+  if(event.target.closest('a[href="#decision-trace"]')) detail.querySelector('#decision-trace').open=true;
   if (!['investigate','retry'].includes(event.target.id)) return;
-  const id=activeId, button=event.target;button.disabled=true;message('');
+  const id=activeId, button=event.target;button.disabled=true;message('');button.textContent='Checking records…';
   try {
     if(button.id==='investigate') {
       const result=await post('/api/invoices/'+id+'/investigate');
@@ -236,7 +273,7 @@ detail.addEventListener('click',async event=>{
     }
     else {const {record}=await post('/api/invoices/'+id+'/retry');updateVerification(id,record);message('Memory sync status: '+record.sync+'.');}
     await refreshTrace(id);renderDetail();
-  }catch(error){message(error.message,true);button.disabled=false;}
+  }catch(error){message(error.message+' Try again.',true);button.disabled=false;button.textContent=button.id==='investigate'?'Run investigation':'Retry';}
 });
 // Enter while editing a reason must never trigger the first submit button (Approve).
 detail.addEventListener('keydown',event=>{
@@ -325,6 +362,9 @@ document.querySelector('#invoice-file').addEventListener('change',async event=>{
   }catch(error){message(error.message,true);}
   finally {input.value='';}
 });
+document.querySelector('nav').addEventListener('click',e=>{
+  if(e.target.closest('a')?.hash==='#decision-trace')detail.querySelector('#decision-trace').open=true;
+});
 try {
   ({invoices,mode:currentMode,session={}}=await request('/api/invoices'));
   renderSession();
@@ -333,4 +373,4 @@ try {
   document.querySelector('#mode').textContent=currentMode==='hindsight'?'Hindsight configured':'Local demo mode';
   renderQueue();renderDetail();
   if(activeId){await refreshTrace(activeId);}
-}catch(error){message(error.message,true);}
+}catch(error){message(error.message,true);detail.innerHTML='<p>Workspace unavailable. <a href="/">Reload records</a></p>';}
